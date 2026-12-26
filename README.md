@@ -2,6 +2,16 @@
 
 > Conditioned reflex protocol and streaming runtime for AI agent threads — zero-LLM, non-blocking, incremental hidden-state hints across any agent harness.
 
+<p align="center">
+  <a href="https://sutra.ntnl.io/#/s/zccz14/reflex">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="https://sutra.ntnl.io/card/zccz14/reflex.svg?theme=dark" />
+      <source media="(prefers-color-scheme: light)" srcset="https://sutra.ntnl.io/card/zccz14/reflex.svg?theme=light" />
+      <img alt="zccz14/reflex — Sutra Pavilion Card" src="https://sutra.ntnl.io/card/zccz14/reflex.svg" width="800" />
+    </picture>
+  </a>
+</p>
+
 Asking an agent to self-retrieve troubleshooting playbooks fails at the exact moment it matters most: an agent stuck inside tunnel vision does not know what it does not know. **Reflex** separates offline intelligence from online reaction: an expensive background model trains or updates a personal, lightweight reflex pack from your historical session tapes, while the online runtime executes in parallel outside the ReAct loop with **zero LLM calls**, **zero blocking latency**, and **bounded incremental hidden state**.
 
 ## Soul Statements
