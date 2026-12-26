@@ -1,0 +1,5 @@
+{"seq":1,"ts_ms":1000,"kind":"session_start","payload":{"goal":"Check open GitHub issues","cwd":"/repo"}}
+{"seq":2,"ts_ms":1100,"kind":"tool_call","payload":{"call_id":"c1","tool":"bash","args":"curl -fsS https://api.github.com/repos/org/repo/issues"}}
+{"seq":3,"ts_ms":1400,"kind":"tool_result","payload":{"call_id":"c1","tool":"bash","exit_code":22,"stdout_tail":"","stderr_tail":"curl: (22) api.github.com returned 403 API rate limit exceeded","duration_ms":300}}
+{"seq":4,"ts_ms":2000,"kind":"tool_call","payload":{"call_id":"c2","tool":"bash","args":"curl -fsS https://api.github.com/repos/org/repo/issues"}}
+{"seq":5,"ts_ms":2500,"kind":"user_message","payload":{"text":"Stop using bare curl, use authenticated gh cli."}}

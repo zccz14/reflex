@@ -1,0 +1,431 @@
+use reflex::adapter::{SourceHarness, convert_reader};
+use reflex::engine::{AsyncReflexWorker, run_ndjson_sidecar};
+use reflex::pack::{Condition, LexicalScope, PackError, ReflexPack, ReflexRule, WeightedTerm};
+use reflex::protocol::{Event, EventKind, HintFeedbackStatus, PROTOCOL_VERSION};
+use reflex::replay::{LabeledTape, ReplayGate, TapeLabel, evaluate_corpus};
+use reflex::state::{HiddenState, MAX_WINDOW_EVENTS, StateError};
+use std::collections::BTreeMap;
+use std::io::Cursor;
+use std::time::{Duration, Instant};
+
+fn sample_pack() -> ReflexPack {
+    ReflexPack {
+        schema_version: PROTOCOL_VERSION.to_string(),
+        pack_id: "personal-v1".to_string(),
+        max_rules: 64,
+        max_prompt_chars: 600,
+        rules: vec![
+            ReflexRule {
+                id: "github-403-use-gh".to_string(),
+                description: "Warn against unauthenticated curl hitting GitHub 403 rate limits".to_string(),
+                condition: Condition::All {
+                    conditions: vec![
+                        Condition::EventKind { kind: "tool_result".to_string() },
+                        Condition::ToolName { tool: "bash".to_string() },
+                        Condition::ExitNonZero,
+                        Condition::StderrRegex { pattern: r"(?i)api\.github\.com.*403|rate limit".to_string() },
+                    ],
+                },
+                prompt: "Hint: unauthenticated curl against GitHub API gets 403 rate-limited; use authenticated `gh api` instead.".to_string(),
+                max_lag: 1,
+                refractory_events: 4,
+                max_fires_per_session: 2,
+            },
+            ReflexRule {
+                id: "thrashing-same-target".to_string(),
+                description: "Catch repeated edits/failures on the same file".to_string(),
+                condition: Condition::All {
+                    conditions: vec![
+                        Condition::TargetChurn { min_touches: 3, window_events: 8 },
+                        Condition::ConsecutiveFailures { min_count: 2, tool: None },
+                    ],
+                },
+                prompt: "Hint: you have modified the same target repeatedly with consecutive failures. Pause and check for structural debt instead of patching symptoms.".to_string(),
+                max_lag: 2,
+                refractory_events: 6,
+                max_fires_per_session: 1,
+            },
+            ReflexRule {
+                id: "lexical-deploy-ci".to_string(),
+                description: "Lexical generalization for manual deployment drift".to_string(),
+                condition: Condition::All {
+                    conditions: vec![
+                        Condition::EventKind { kind: "tool_call".to_string() },
+                        Condition::LexicalScore {
+                            terms: vec![
+                                WeightedTerm { term: "wrangler".to_string(), weight: 0.6 },
+                                WeightedTerm { term: "deploy".to_string(), weight: 0.5 },
+                                WeightedTerm { term: "oauth".to_string(), weight: 0.3 },
+                            ],
+                            threshold: 1.0,
+                            scope: LexicalScope::Event,
+                        },
+                    ],
+                },
+                prompt: "Hint: single-instance production services deploy through GitHub Actions CI/CD, not local wrangler OAuth.".to_string(),
+                max_lag: 1,
+                refractory_events: 10,
+                max_fires_per_session: 1,
+            },
+        ],
+    }
+}
+
+#[test]
+fn complexity_budget_and_validation_reject_invalid_packs() {
+    let mut pack = sample_pack();
+    pack.max_rules = 2;
+    assert!(matches!(
+        pack.compile(),
+        Err(PackError::TooManyRules { count: 3, max: 2 })
+    ));
+
+    let mut dup = sample_pack();
+    dup.rules[1].id = dup.rules[0].id.clone();
+    assert!(matches!(dup.compile(), Err(PackError::DuplicateRuleId(_))));
+
+    let mut long_prompt = sample_pack();
+    long_prompt.max_prompt_chars = 10;
+    assert!(matches!(
+        long_prompt.compile(),
+        Err(PackError::PromptTooLong { .. })
+    ));
+}
+
+#[test]
+fn hidden_state_incremental_step_watermark_and_feedback_loop() {
+    let compiled = sample_pack().compile().unwrap();
+    let mut state = HiddenState::init(&compiled);
+
+    let err_event = Event {
+        seq: 1,
+        ts_ms: 1000,
+        kind: EventKind::ToolResult {
+            call_id: "c1".to_string(),
+            tool: "bash".to_string(),
+            exit_code: 22,
+            stdout_tail: String::new(),
+            stderr_tail: "curl: https://api.github.com/repos/x/y returned 403 rate limit"
+                .to_string(),
+            duration_ms: 210,
+            target: None,
+        },
+    };
+    let hint1 = state
+        .step(&compiled, &err_event)
+        .unwrap()
+        .expect("should trigger hint");
+    assert_eq!(hint1.reflex_id, "github-403-use-gh");
+    assert_eq!(hint1.based_on_seq, 1);
+
+    // Stale watermark at seq=5 (> max_lag 1) drops hint instead of injecting outdated advice.
+    let stale_poll = state.poll_outbox(5);
+    assert!(stale_poll.hint.is_none());
+    assert_eq!(stale_poll.dropped_stale.len(), 1);
+
+    // Feed dropped_stale back: must NOT burn delivery count so rule can fire again.
+    let drop_fb = Event {
+        seq: 2,
+        ts_ms: 1005,
+        kind: EventKind::HintFeedback {
+            hint_id: hint1.hint_id.clone(),
+            reflex_id: hint1.reflex_id.clone(),
+            status: HintFeedbackStatus::DroppedStale,
+        },
+    };
+    assert!(state.step(&compiled, &drop_fb).unwrap().is_none());
+    assert!(!state.delivered_by_rule.contains_key("github-403-use-gh"));
+
+    // Next identical error fires again cleanly.
+    let err_event2 = Event {
+        seq: 3,
+        ..err_event.clone()
+    };
+    let hint2 = state
+        .step(&compiled, &err_event2)
+        .unwrap()
+        .expect("should fire again after stale drop");
+    let fresh_poll = state.poll_outbox(4); // lag = 1 <= max_lag
+    assert_eq!(
+        fresh_poll.hint.as_ref().map(|h| h.hint_id.as_str()),
+        Some(hint2.hint_id.as_str())
+    );
+
+    // Confirm delivery: now refractory window (4 events) suppresses immediate re-trigger.
+    let delivered_fb = Event {
+        seq: 4,
+        ts_ms: 1010,
+        kind: EventKind::HintFeedback {
+            hint_id: hint2.hint_id.clone(),
+            reflex_id: hint2.reflex_id.clone(),
+            status: HintFeedbackStatus::Delivered,
+        },
+    };
+    state.step(&compiled, &delivered_fb).unwrap();
+
+    let err_during_refractory = Event {
+        seq: 6,
+        ..err_event.clone()
+    };
+    assert!(
+        state
+            .step(&compiled, &err_during_refractory)
+            .unwrap()
+            .is_none()
+    );
+
+    // After refractory (>= 4 + 4 = 8), second delivery is permitted (max_fires_per_session = 2).
+    let err_after_refractory = Event {
+        seq: 9,
+        ..err_event.clone()
+    };
+    assert!(
+        state
+            .step(&compiled, &err_after_refractory)
+            .unwrap()
+            .is_some()
+    );
+
+    // Serialization round-trip preserves hidden state identically.
+    let bytes = state.to_bytes().unwrap();
+    let restored = HiddenState::from_bytes(&bytes).unwrap();
+    assert_eq!(state, restored);
+
+    // Non-monotonic seq is rejected.
+    assert!(matches!(
+        state.step(
+            &compiled,
+            &Event {
+                seq: 9,
+                ..err_event
+            }
+        ),
+        Err(StateError::NonMonotonicSeq {
+            last_seq: 9,
+            incoming_seq: 9
+        })
+    ));
+}
+
+#[test]
+fn hidden_state_window_remains_bounded_on_long_sessions() {
+    let compiled = sample_pack().compile().unwrap();
+    let mut state = HiddenState::init(&compiled);
+
+    for seq in 1..=250u64 {
+        let ev = Event {
+            seq,
+            ts_ms: seq * 10,
+            kind: EventKind::ToolResult {
+                call_id: format!("c{seq}"),
+                tool: "bash".to_string(),
+                exit_code: 0,
+                stdout_tail: "ok".to_string(),
+                stderr_tail: String::new(),
+                duration_ms: 5,
+                target: None,
+            },
+        };
+        state.step(&compiled, &ev).unwrap();
+    }
+
+    assert_eq!(state.total_events, 250);
+    assert_eq!(state.window.len(), MAX_WINDOW_EVENTS);
+}
+
+#[test]
+fn async_worker_runs_non_blocking_and_supports_hot_reload_and_sidecar() {
+    let compiled = sample_pack().compile().unwrap();
+    let worker = AsyncReflexWorker::spawn(compiled, None).unwrap();
+
+    let ev = Event {
+        seq: 1,
+        ts_ms: 100,
+        kind: EventKind::ToolCall {
+            call_id: "c1".to_string(),
+            tool: "bash".to_string(),
+            args: "npx wrangler deploy --env prod".to_string(),
+            target: None,
+        },
+    };
+    assert!(worker.push_event(ev.clone()));
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut received = None;
+    while Instant::now() < deadline {
+        let poll = worker.try_poll_hint(1);
+        if poll.hint.is_some() {
+            received = poll.hint;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let hint = received.expect("async worker should emit hint without blocking caller");
+    assert_eq!(hint.reflex_id, "lexical-deploy-ci");
+    assert!(worker.ack_feedback(2, 105, &hint, HintFeedbackStatus::Delivered));
+
+    // Hot reload with a new pack fast-forwards tape cleanly.
+    let mut pack2 = sample_pack();
+    pack2.pack_id = "personal-v2".to_string();
+    let compiled2 = pack2.compile().unwrap();
+    worker.reload_pack(compiled2, vec![ev]).unwrap();
+    let snap_bytes = worker.snapshot_state().unwrap();
+    let snap = HiddenState::from_bytes(&snap_bytes).unwrap();
+    assert_eq!(snap.pack_id, "personal-v2");
+    assert_eq!(snap.last_seq, Some(1));
+
+    // NDJSON sidecar protocol round-trip.
+    let input = concat!(
+        "{\"op\":\"poll_hint\",\"current_seq\":1}\n",
+        "{\"op\":\"snapshot\"}\n",
+        "{\"op\":\"shutdown\"}\n"
+    );
+    let mut output = Vec::new();
+    run_ndjson_sidecar(&worker, Cursor::new(input), &mut output).unwrap();
+    let out_text = String::from_utf8(output).unwrap();
+    assert!(out_text.contains("\"status\":\"poll\""));
+    assert!(out_text.contains("\"status\":\"snapshot\""));
+    assert!(out_text.contains("\"status\":\"shutdown\""));
+}
+
+#[test]
+fn replay_gate_measures_zero_fp_and_lead_time_and_detects_regressions() {
+    let compiled = sample_pack().compile().unwrap();
+    let clean_tape = LabeledTape {
+        name: "clean-build.jsonl".to_string(),
+        label: TapeLabel::Clean,
+        correction_seq: None,
+        events: vec![
+            Event {
+                seq: 1,
+                ts_ms: 1,
+                kind: EventKind::SessionStart {
+                    goal: "Run unit tests".to_string(),
+                    cwd: "/repo".to_string(),
+                    meta: BTreeMap::new(),
+                },
+            },
+            Event {
+                seq: 2,
+                ts_ms: 2,
+                kind: EventKind::ToolResult {
+                    call_id: "c1".to_string(),
+                    tool: "bash".to_string(),
+                    exit_code: 0,
+                    stdout_tail: "test result: ok".to_string(),
+                    stderr_tail: String::new(),
+                    duration_ms: 120,
+                    target: None,
+                },
+            },
+        ],
+    };
+
+    let pitfall_tape = LabeledTape {
+        name: "thrash-loop.jsonl".to_string(),
+        label: TapeLabel::Pitfall,
+        correction_seq: Some(6),
+        events: vec![
+            Event {
+                seq: 1,
+                ts_ms: 1,
+                kind: EventKind::ToolCall {
+                    call_id: "1".to_string(),
+                    tool: "edit".to_string(),
+                    args: "patch okx_engine.rs".to_string(),
+                    target: Some("src/okx_engine.rs".to_string()),
+                },
+            },
+            Event {
+                seq: 2,
+                ts_ms: 2,
+                kind: EventKind::ToolResult {
+                    call_id: "1".to_string(),
+                    tool: "bash".to_string(),
+                    exit_code: 1,
+                    stdout_tail: String::new(),
+                    stderr_tail: "test failed".to_string(),
+                    duration_ms: 50,
+                    target: Some("src/okx_engine.rs".to_string()),
+                },
+            },
+            Event {
+                seq: 3,
+                ts_ms: 3,
+                kind: EventKind::ToolResult {
+                    call_id: "2".to_string(),
+                    tool: "bash".to_string(),
+                    exit_code: 1,
+                    stdout_tail: String::new(),
+                    stderr_tail: "test failed again".to_string(),
+                    duration_ms: 50,
+                    target: Some("src/okx_engine.rs".to_string()),
+                },
+            },
+            Event {
+                seq: 6,
+                ts_ms: 6,
+                kind: EventKind::UserMessage {
+                    text: "Stop patching this state machine and ship the mainline.".to_string(),
+                },
+            },
+        ],
+    };
+
+    let report = evaluate_corpus(
+        &compiled,
+        &[clean_tape, pitfall_tape],
+        &ReplayGate {
+            max_fp_rate: 0.0,
+            min_hit_rate: 1.0,
+        },
+    )
+    .unwrap();
+
+    assert!(report.gate_passed);
+    assert_eq!(report.clean_tapes_with_fp, 0);
+    assert_eq!(report.pitfall_hits, 1);
+    assert_eq!(report.avg_lead_steps, Some(3.0));
+}
+
+#[test]
+fn adapters_normalize_claude_cybion_and_codex_into_standard_tape() {
+    let claude_log = concat!(
+        "{\"type\":\"user\",\"cwd\":\"/work/app\",\"message\":{\"role\":\"user\",\"content\":\"fix deploy\"}}\n",
+        "{\"type\":\"assistant\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"tool_use\",\"id\":\"tu1\",\"name\":\"bash\",\"input\":{\"command\":\"npx wrangler deploy\"}}]}}\n",
+        "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"tu1\",\"is_error\":true,\"content\":\"OAuth token expired\"}]}}\n"
+    );
+    let claude_events = convert_reader(SourceHarness::ClaudeCode, Cursor::new(claude_log)).unwrap();
+    assert_eq!(claude_events.len(), 4);
+    assert_eq!(claude_events[0].kind.kind_name(), "session_start");
+    assert_eq!(claude_events[2].kind.kind_name(), "tool_call");
+    assert_eq!(claude_events[3].kind.kind_name(), "tool_result");
+
+    let cybion_log = concat!(
+        "{\"type\":\"message\",\"role\":\"user\",\"content\":\"check github issues\"}\n",
+        "{\"type\":\"custom_tool_call\",\"call_id\":\"k1\",\"name\":\"bash\",\"input\":\"{\\\"command\\\":\\\"curl https://api.github.com\\\"}\"}\n",
+        "{\"type\":\"custom_tool_call_output\",\"call_id\":\"k1\",\"output\":\"{\\\"exit_code\\\":22,\\\"stderr\\\":\\\"api.github.com 403 rate limit\\\"}\"}\n"
+    );
+    let cybion_events = convert_reader(SourceHarness::Cybion, Cursor::new(cybion_log)).unwrap();
+    assert_eq!(cybion_events.len(), 3);
+
+    // Feed converted Cybion events directly into HiddenState: online/offline isomorphism.
+    let compiled = sample_pack().compile().unwrap();
+    let mut state = HiddenState::init(&compiled);
+    let mut fired = None;
+    for ev in &cybion_events {
+        if let Some(hint) = state.step(&compiled, ev).unwrap() {
+            fired = Some(hint);
+        }
+    }
+    assert_eq!(fired.unwrap().reflex_id, "github-403-use-gh");
+
+    let codex_log = concat!(
+        "{\"type\":\"session_meta\",\"payload\":{\"cwd\":\"/repo\"}}\n",
+        "{\"type\":\"response_item\",\"payload\":{\"type\":\"function_call\",\"call_id\":\"f1\",\"name\":\"bash\",\"arguments\":\"{\\\"path\\\":\\\"src/lib.rs\\\"}\"}}\n"
+    );
+    let codex_events = convert_reader(SourceHarness::Codex, Cursor::new(codex_log)).unwrap();
+    assert_eq!(codex_events.len(), 2);
+    assert_eq!(codex_events[0].kind.kind_name(), "session_start");
+    assert_eq!(codex_events[1].kind.kind_name(), "tool_call");
+}
