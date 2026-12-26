@@ -46,3 +46,7 @@ jobs:
             --clean examples/clean-tape.jsonl \
             --pitfall examples/pitfall-tape.jsonl:5 \
             --max-fp-rate 0.0 --min-hit-rate 1.0
+          cargo run --locked -- audit --pack examples/starter-pack.json \
+            --tape examples/audit-treatment.jsonl \
+            --tape examples/audit-shadow.jsonl \
+            --min-samples 1

@@ -472,3 +472,332 @@ fn codex_adapter_unwraps_array_outputs_nested_metadata_and_apply_patch_targets()
         other => panic!("expected tool_result, got {other:?}"),
     }
 }
+
+#[test]
+fn shadow_withheld_is_deterministic_and_symmetric_with_delivered_suppression() {
+    use reflex::protocol::should_shadow_withhold;
+
+    assert!(!should_shadow_withhold("sess-1", "rule-a", 0.0));
+    assert!(should_shadow_withhold("sess-1", "rule-a", 1.0));
+    let first = should_shadow_withhold("sess-42", "github-403-use-gh", 0.15);
+    assert_eq!(
+        first,
+        should_shadow_withhold("sess-42", "github-403-use-gh", 0.15)
+    );
+
+    let mut held = 0usize;
+    for i in 0..1000 {
+        if should_shadow_withhold(&format!("sess-{i}"), "github-403-use-gh", 0.15) {
+            held += 1;
+        }
+    }
+    assert!(
+        (100..=210).contains(&held),
+        "expected ~150/1000 shadow assignments, got {held}"
+    );
+
+    let compiled = sample_pack().compile().unwrap();
+    let mut state = HiddenState::init(&compiled);
+    let err_event = Event {
+        seq: 1,
+        ts_ms: 1000,
+        kind: EventKind::ToolResult {
+            call_id: "c1".to_string(),
+            tool: "bash".to_string(),
+            exit_code: 22,
+            stdout_tail: String::new(),
+            stderr_tail: "api.github.com 403 rate limit".to_string(),
+            duration_ms: 50,
+            target: None,
+        },
+    };
+    let hint = state.step(&compiled, &err_event).unwrap().unwrap();
+    let fb = Event {
+        seq: 2,
+        ts_ms: 1010,
+        kind: EventKind::HintFeedback {
+            hint_id: hint.hint_id,
+            reflex_id: hint.reflex_id,
+            status: HintFeedbackStatus::ShadowWithheld,
+        },
+    };
+    state.step(&compiled, &fb).unwrap();
+
+    // Refractory suppression must apply identically to ShadowWithheld so Treatment and Shadow remain balanced.
+    let during_refractory = Event {
+        seq: 4,
+        ..err_event.clone()
+    };
+    assert!(state.step(&compiled, &during_refractory).unwrap().is_none());
+    let rec = state.delivered_by_rule.get("github-403-use-gh").unwrap();
+    assert_eq!(rec.count, 1);
+    assert_eq!(rec.shadow_count, 1);
+}
+
+#[test]
+fn causal_audit_proves_lift_identifies_no_lift_and_flags_backfire() {
+    use reflex::audit::{AuditConfig, RuleVerdict, audit_tapes};
+
+    let pack = ReflexPack {
+        schema_version: PROTOCOL_VERSION.to_string(),
+        pack_id: "audit-test-v1".to_string(),
+        max_rules: 16,
+        max_prompt_chars: 400,
+        rules: vec![
+            ReflexRule {
+                id: "proven-helper".to_string(),
+                description: "Clearly prevents repeats".to_string(),
+                condition: Condition::All {
+                    conditions: vec![
+                        Condition::EventKind {
+                            kind: "tool_result".to_string(),
+                        },
+                        Condition::ExitNonZero,
+                        Condition::StderrRegex {
+                            pattern: "ERR_ALPHA".to_string(),
+                        },
+                    ],
+                },
+                prompt: "Use alpha fix".to_string(),
+                max_lag: 1,
+                refractory_events: 4,
+                max_fires_per_session: 1,
+            },
+            ReflexRule {
+                id: "useless-noise".to_string(),
+                description: "Agent recovers identically with or without hint".to_string(),
+                condition: Condition::All {
+                    conditions: vec![
+                        Condition::EventKind {
+                            kind: "tool_result".to_string(),
+                        },
+                        Condition::ExitNonZero,
+                        Condition::StderrRegex {
+                            pattern: "ERR_BETA".to_string(),
+                        },
+                    ],
+                },
+                prompt: "Obvious beta advice".to_string(),
+                max_lag: 1,
+                refractory_events: 4,
+                max_fires_per_session: 1,
+            },
+            ReflexRule {
+                id: "harmful-backfire".to_string(),
+                description: "Triggers new failures after zero-error call".to_string(),
+                condition: Condition::All {
+                    conditions: vec![
+                        Condition::EventKind {
+                            kind: "tool_call".to_string(),
+                        },
+                        Condition::ArgsRegex {
+                            pattern: "GAMMA_OP".to_string(),
+                        },
+                    ],
+                },
+                prompt: "Bad gamma advice".to_string(),
+                max_lag: 1,
+                refractory_events: 4,
+                max_fires_per_session: 1,
+            },
+        ],
+    };
+    let compiled = pack.compile().unwrap();
+
+    let mut tapes: Vec<Vec<Event>> = Vec::new();
+    // 6 Treatment tapes for proven-helper (0 repeats, all break_out) + 6 Shadow tapes (5/6 repeat)
+    for i in 0..6 {
+        tapes.push(vec![
+            Event {
+                seq: 1,
+                ts_ms: 1,
+                kind: EventKind::ToolResult {
+                    call_id: "1".to_string(),
+                    tool: "bash".to_string(),
+                    exit_code: 1,
+                    stdout_tail: String::new(),
+                    stderr_tail: "ERR_ALPHA".to_string(),
+                    duration_ms: 10,
+                    target: None,
+                },
+            },
+            Event {
+                seq: 2,
+                ts_ms: 2,
+                kind: EventKind::HintFeedback {
+                    hint_id: format!("ht_{i}"),
+                    reflex_id: "proven-helper".to_string(),
+                    status: HintFeedbackStatus::Delivered,
+                },
+            },
+            Event {
+                seq: 3,
+                ts_ms: 3,
+                kind: EventKind::ToolResult {
+                    call_id: "2".to_string(),
+                    tool: "bash".to_string(),
+                    exit_code: 0,
+                    stdout_tail: "fixed".to_string(),
+                    stderr_tail: String::new(),
+                    duration_ms: 10,
+                    target: None,
+                },
+            },
+        ]);
+
+        let shadow_repeats = i < 5;
+        let mut st = vec![
+            Event {
+                seq: 1,
+                ts_ms: 1,
+                kind: EventKind::ToolResult {
+                    call_id: "1".to_string(),
+                    tool: "bash".to_string(),
+                    exit_code: 1,
+                    stdout_tail: String::new(),
+                    stderr_tail: "ERR_ALPHA".to_string(),
+                    duration_ms: 10,
+                    target: None,
+                },
+            },
+            Event {
+                seq: 2,
+                ts_ms: 2,
+                kind: EventKind::HintFeedback {
+                    hint_id: format!("hs_{i}"),
+                    reflex_id: "proven-helper".to_string(),
+                    status: HintFeedbackStatus::ShadowWithheld,
+                },
+            },
+        ];
+        if shadow_repeats {
+            st.push(Event {
+                seq: 3,
+                ts_ms: 3,
+                kind: EventKind::ToolResult {
+                    call_id: "2".to_string(),
+                    tool: "bash".to_string(),
+                    exit_code: 1,
+                    stdout_tail: String::new(),
+                    stderr_tail: "ERR_ALPHA again".to_string(),
+                    duration_ms: 10,
+                    target: None,
+                },
+            });
+        }
+        tapes.push(st);
+    }
+
+    // 5 Treatment + 5 Shadow tapes for useless-noise (0% repeat in both -> PruneNoLift)
+    for i in 0..5 {
+        for status in [
+            HintFeedbackStatus::Delivered,
+            HintFeedbackStatus::ShadowWithheld,
+        ] {
+            tapes.push(vec![
+                Event {
+                    seq: 1,
+                    ts_ms: 1,
+                    kind: EventKind::ToolResult {
+                        call_id: "1".to_string(),
+                        tool: "bash".to_string(),
+                        exit_code: 1,
+                        stdout_tail: String::new(),
+                        stderr_tail: "ERR_BETA".to_string(),
+                        duration_ms: 10,
+                        target: None,
+                    },
+                },
+                Event {
+                    seq: 2,
+                    ts_ms: 2,
+                    kind: EventKind::HintFeedback {
+                        hint_id: format!("hb_{i}_{status:?}"),
+                        reflex_id: "useless-noise".to_string(),
+                        status,
+                    },
+                },
+                Event {
+                    seq: 3,
+                    ts_ms: 3,
+                    kind: EventKind::ToolResult {
+                        call_id: "2".to_string(),
+                        tool: "bash".to_string(),
+                        exit_code: 0,
+                        stdout_tail: "ok".to_string(),
+                        stderr_tail: String::new(),
+                        duration_ms: 10,
+                        target: None,
+                    },
+                },
+            ]);
+        }
+    }
+
+    // 5 Treatment tapes for harmful-backfire (zero-error trigger followed immediately by error -> Backfire -> PruneHarmful)
+    for i in 0..5 {
+        tapes.push(vec![
+            Event {
+                seq: 1,
+                ts_ms: 1,
+                kind: EventKind::ToolCall {
+                    call_id: "1".to_string(),
+                    tool: "bash".to_string(),
+                    args: "GAMMA_OP".to_string(),
+                    target: None,
+                },
+            },
+            Event {
+                seq: 2,
+                ts_ms: 2,
+                kind: EventKind::HintFeedback {
+                    hint_id: format!("hg_{i}"),
+                    reflex_id: "harmful-backfire".to_string(),
+                    status: HintFeedbackStatus::Delivered,
+                },
+            },
+            Event {
+                seq: 3,
+                ts_ms: 3,
+                kind: EventKind::ToolResult {
+                    call_id: "2".to_string(),
+                    tool: "bash".to_string(),
+                    exit_code: 1,
+                    stdout_tail: String::new(),
+                    stderr_tail: "broke after bad hint".to_string(),
+                    duration_ms: 10,
+                    target: None,
+                },
+            },
+        ]);
+    }
+
+    let report = audit_tapes(
+        &compiled,
+        &tapes,
+        &AuditConfig {
+            lookahead_events: 6,
+            min_samples: 5,
+        },
+    )
+    .unwrap();
+
+    let by_id: std::collections::BTreeMap<_, _> = report
+        .rules
+        .iter()
+        .map(|r| (r.rule_id.as_str(), r))
+        .collect();
+
+    let proven = by_id["proven-helper"];
+    assert_eq!(proven.verdict, RuleVerdict::KeepProven);
+    assert_eq!(proven.receipts.break_out, 6);
+    assert!(proven.causal_lift.unwrap() > 0.8);
+    assert!(proven.estimated_prevented_repeats >= 4.9);
+
+    let noise = by_id["useless-noise"];
+    assert_eq!(noise.verdict, RuleVerdict::PruneNoLift);
+
+    let harmful = by_id["harmful-backfire"];
+    assert_eq!(harmful.verdict, RuleVerdict::PruneHarmful);
+    assert_eq!(harmful.receipts.backfire, 5);
+}

@@ -60,6 +60,8 @@ pub struct EventDigest {
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct DeliveryRecord {
     pub count: u32,
+    #[serde(default)]
+    pub shadow_count: u32,
     pub last_delivered_seq: u64,
 }
 
@@ -154,10 +156,19 @@ impl HiddenState {
                 {
                     self.in_flight_by_rule.remove(reflex_id);
                 }
-                if *status == HintFeedbackStatus::Delivered {
-                    let entry = self.delivered_by_rule.entry(reflex_id.clone()).or_default();
-                    entry.count += 1;
-                    entry.last_delivered_seq = event.seq;
+                match status {
+                    HintFeedbackStatus::Delivered => {
+                        let entry = self.delivered_by_rule.entry(reflex_id.clone()).or_default();
+                        entry.count += 1;
+                        entry.last_delivered_seq = event.seq;
+                    }
+                    HintFeedbackStatus::ShadowWithheld => {
+                        let entry = self.delivered_by_rule.entry(reflex_id.clone()).or_default();
+                        entry.count += 1;
+                        entry.shadow_count += 1;
+                        entry.last_delivered_seq = event.seq;
+                    }
+                    HintFeedbackStatus::DroppedStale => {}
                 }
                 return Ok(None);
             }
@@ -334,7 +345,7 @@ fn truncate_chars(text: &str, max_chars: usize) -> String {
     text.chars().take(max_chars).collect()
 }
 
-fn eval_condition(cond: &CompiledCondition, state: &HiddenState, event: &Event) -> bool {
+pub(crate) fn eval_condition(cond: &CompiledCondition, state: &HiddenState, event: &Event) -> bool {
     match cond {
         CompiledCondition::EventKind(expected) => event.kind.kind_name() == expected,
         CompiledCondition::ToolName(expected) => match &event.kind {
