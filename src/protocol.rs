@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 
 pub const PROTOCOL_VERSION: &str = "reflex/v0";
@@ -68,6 +69,7 @@ pub enum EventKind {
 pub enum HintFeedbackStatus {
     Delivered,
     DroppedStale,
+    ShadowWithheld,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -83,6 +85,25 @@ impl Hint {
     pub fn is_fresh_at(&self, current_seq: u64) -> bool {
         current_seq.saturating_sub(self.based_on_seq) <= self.max_lag
     }
+}
+
+pub fn should_shadow_withhold(session_key: &str, reflex_id: &str, shadow_rate: f64) -> bool {
+    if !shadow_rate.is_finite() || shadow_rate <= 0.0 {
+        return false;
+    }
+    if shadow_rate >= 1.0 {
+        return true;
+    }
+    let mut hasher = Sha256::new();
+    hasher.update(session_key.as_bytes());
+    hasher.update(b"::");
+    hasher.update(reflex_id.as_bytes());
+    let digest = hasher.finalize();
+    let sample = u64::from_be_bytes([
+        digest[0], digest[1], digest[2], digest[3], digest[4], digest[5], digest[6], digest[7],
+    ]);
+    let unit = (sample as f64) / (u64::MAX as f64);
+    unit < shadow_rate
 }
 
 impl EventKind {
@@ -126,7 +147,13 @@ pub fn schema_json() -> Value {
             "tool_result",
             "hint_feedback"
         ],
-        "watermark_rule": "deliver iff current_seq - hint.based_on_seq <= hint.max_lag; always emit hint_feedback(delivered|dropped_stale) back into the stream",
+        "hint_feedback_statuses": [
+            "delivered",
+            "dropped_stale",
+            "shadow_withheld"
+        ],
+        "watermark_rule": "deliver iff current_seq - hint.based_on_seq <= hint.max_lag; always emit hint_feedback(delivered|dropped_stale|shadow_withheld) back into the stream",
+        "causal_audit": "harnesses may withhold a deterministic fraction of eligible fresh hints via shadow_withheld to measure Treatment vs Shadow causal lift via `reflex audit`",
         "single_action": "emit silence or one short prompt Hint; never mutate tool arguments or execute external LLM calls at runtime"
     })
 }

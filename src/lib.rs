@@ -1,4 +1,5 @@
 pub mod adapter;
+pub mod audit;
 pub mod cli;
 pub mod engine;
 pub mod pack;

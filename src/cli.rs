@@ -1,4 +1,7 @@
 use crate::adapter::{SourceHarness, convert_reader};
+use crate::audit::{
+    AuditConfig, DEFAULT_LOOKAHEAD_EVENTS, DEFAULT_MIN_SAMPLES, RuleVerdict, audit_tapes,
+};
 use crate::engine::{AsyncReflexWorker, run_ndjson_sidecar};
 use crate::pack::{CompiledPack, ReflexPack};
 use crate::protocol::{Event, schema_json};
@@ -62,6 +65,19 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
+    /// Audit Treatment vs Shadow Holdout RCT tapes to produce causal P&L and pruning verdicts
+    Audit {
+        #[arg(long)]
+        pack: PathBuf,
+        #[arg(long = "tape", required = true)]
+        tapes: Vec<PathBuf>,
+        #[arg(long, default_value_t = DEFAULT_LOOKAHEAD_EVENTS)]
+        lookahead: usize,
+        #[arg(long, default_value_t = DEFAULT_MIN_SAMPLES)]
+        min_samples: usize,
+        #[arg(long)]
+        json: bool,
+    },
     /// Convert harness-specific session logs into standard reflex/v0 tape JSONL
     Convert {
         #[arg(long = "from")]
@@ -103,6 +119,13 @@ fn dispatch(cli: Cli) -> Result<ExitCode, String> {
             min_hit_rate,
             json,
         } => cmd_replay(&pack, &clean, &pitfall, max_fp_rate, min_hit_rate, json),
+        Commands::Audit {
+            pack,
+            tapes,
+            lookahead,
+            min_samples,
+            json,
+        } => cmd_audit(&pack, &tapes, lookahead, min_samples, json),
         Commands::Convert {
             from,
             input,
@@ -370,5 +393,82 @@ fn cmd_convert(
         .map_err(|e| e.to_string())?;
     }
     out.flush().map_err(|e| e.to_string())?;
+    Ok(ExitCode::SUCCESS)
+}
+
+fn fmt_pct(opt: Option<f64>) -> String {
+    opt.map(|v| format!("{:.1}%", v * 100.0))
+        .unwrap_or_else(|| "n/a".to_string())
+}
+
+fn verdict_label(verdict: RuleVerdict) -> &'static str {
+    match verdict {
+        RuleVerdict::KeepProven => "KEEP_PROVEN",
+        RuleVerdict::PruneNoLift => "PRUNE_NO_LIFT",
+        RuleVerdict::PruneHarmful => "PRUNE_HARMFUL",
+        RuleVerdict::Collecting => "COLLECTING",
+    }
+}
+
+fn cmd_audit(
+    pack_path: &Path,
+    tape_paths: &[PathBuf],
+    lookahead_events: usize,
+    min_samples: usize,
+    as_json: bool,
+) -> Result<ExitCode, String> {
+    let compiled = load_compiled_pack(pack_path)?;
+    let mut tapes = Vec::with_capacity(tape_paths.len());
+    for path in tape_paths {
+        tapes.push(read_tape_events(path)?);
+    }
+    let config = AuditConfig {
+        lookahead_events,
+        min_samples,
+    };
+    let report = audit_tapes(&compiled, &tapes, &config).map_err(|e| e.to_string())?;
+
+    if as_json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
+        );
+    } else {
+        println!(
+            "pack={} tapes={} delivered={} shadow={} dropped_stale={}",
+            report.pack_id,
+            report.tapes_analyzed,
+            report.total_delivered,
+            report.total_shadow_withheld,
+            report.total_dropped_stale
+        );
+        println!(
+            "repeat_rate: treatment={} shadow={} causal_reduction={} prevented_repeats={:.1}",
+            fmt_pct(report.treatment_repeat_rate),
+            fmt_pct(report.shadow_repeat_rate),
+            fmt_pct(report.repeat_rate_reduction),
+            report.estimated_prevented_repeats
+        );
+        println!(
+            "receipts: break_out={} ignored={} backfire={} inconclusive={}",
+            report.receipts.break_out,
+            report.receipts.ignored,
+            report.receipts.backfire,
+            report.receipts.inconclusive
+        );
+        for rule in &report.rules {
+            println!(
+                "  rule={} delivered={} shadow={} treat_rep={} shadow_rep={} lift={} verdict={}",
+                rule.rule_id,
+                rule.delivered_n,
+                rule.shadow_n,
+                fmt_pct(rule.treatment_repeat_rate),
+                fmt_pct(rule.shadow_repeat_rate),
+                fmt_pct(rule.causal_lift),
+                verdict_label(rule.verdict)
+            );
+        }
+    }
+
     Ok(ExitCode::SUCCESS)
 }
