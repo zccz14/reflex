@@ -1,0 +1,40 @@
+{
+  "schema_version": "reflex/v0",
+  "pack_id": "starter-reflexes-v1",
+  "max_rules": 64,
+  "max_prompt_chars": 600,
+  "rules": [
+    {
+      "id": "github-403-use-gh",
+      "description": "Catch unauthenticated curl hitting GitHub API 403 rate limits",
+      "condition": {
+        "type": "all",
+        "conditions": [
+          { "type": "event_kind", "kind": "tool_result" },
+          { "type": "tool_name", "tool": "bash" },
+          { "type": "exit_non_zero" },
+          { "type": "stderr_regex", "pattern": "(?i)api\\.github\\.com.*403|rate limit" }
+        ]
+      },
+      "prompt": "Reflex hint: unauthenticated curl against api.github.com triggers misleading 403 rate limits. Switch to authenticated `gh api`.",
+      "max_lag": 1,
+      "refractory_events": 6,
+      "max_fires_per_session": 1
+    },
+    {
+      "id": "same-file-thrashing",
+      "description": "Detect repeated edit-fail churn on the same file",
+      "condition": {
+        "type": "all",
+        "conditions": [
+          { "type": "target_churn", "min_touches": 3, "window_events": 8 },
+          { "type": "consecutive_failures", "min_count": 2 }
+        ]
+      },
+      "prompt": "Reflex hint: repeated modifications on the same target with consecutive failures often indicate structural debt rather than a local bug. Pause and reassess.",
+      "max_lag": 2,
+      "refractory_events": 8,
+      "max_fires_per_session": 1
+    }
+  ]
+}

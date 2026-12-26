@@ -1,0 +1,48 @@
+name: PR Check
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: pr-check-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  pr-check:
+    name: pr-check
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Install sutra
+        run: |
+          curl -fsSL https://raw.githubusercontent.com/zccz14/sutra/main/scripts/install.sh | SUTRA_INSTALL_DIR="$HOME/.local/bin" sh
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+      - name: Check installer syntax
+        run: sh -n scripts/install.sh
+      - name: Check formatting
+        run: cargo fmt --check
+      - name: Clippy
+        run: cargo clippy --all-targets --locked -- -D warnings
+      - name: Tests
+        run: cargo test --locked
+      - name: Sutra contract gate
+        run: sutra check
+      - name: Verify starter replay gate
+        run: |
+          cargo run --locked -- validate --pack examples/starter-pack.json
+          cargo run --locked -- replay --pack examples/starter-pack.json \
+            --clean examples/clean-tape.jsonl \
+            --pitfall examples/pitfall-tape.jsonl:5 \
+            --max-fp-rate 0.0 --min-hit-rate 1.0
