@@ -429,3 +429,46 @@ fn adapters_normalize_claude_cybion_and_codex_into_standard_tape() {
     assert_eq!(codex_events[0].kind.kind_name(), "session_start");
     assert_eq!(codex_events[1].kind.kind_name(), "tool_call");
 }
+
+#[test]
+fn codex_adapter_unwraps_array_outputs_nested_metadata_and_apply_patch_targets() {
+    let codex_real = concat!(
+        "{\"type\":\"session_meta\",\"payload\":{\"cwd\":\"/Users/dev/project\"}}\n",
+        "{\"type\":\"response_item\",\"payload\":{\"type\":\"custom_tool_call\",\"call_id\":\"c1\",\"name\":\"exec\",\"input\":\"const patch = \\\"*** Begin Patch\\\\n*** Update File: src/engine.rs\\\\n@@\\\";\"}}\n",
+        "{\"type\":\"response_item\",\"payload\":{\"type\":\"custom_tool_call_output\",\"call_id\":\"c1\",\"output\":[{\"type\":\"input_text\",\"text\":\"Script completed\\nOutput:\\n\"},{\"type\":\"input_text\",\"text\":\"{\\\"exit_code\\\":0,\\\"output\\\":\\\"ok\\\"}\"},{\"type\":\"input_text\",\"text\":\"{\\\"exit_code\\\":1,\\\"output\\\":\\\"apply_patch verification failed: failed to find expected lines\\\"}\"}]}}\n",
+        "{\"type\":\"response_item\",\"payload\":{\"type\":\"function_call\",\"call_id\":\"c2\",\"name\":\"shell\",\"arguments\":\"{\\\"command\\\":[\\\"bash\\\",\\\"-lc\\\",\\\"false\\\"]}\"}}\n",
+        "{\"type\":\"response_item\",\"payload\":{\"type\":\"function_call_output\",\"call_id\":\"c2\",\"output\":\"{\\\"output\\\":\\\"boom\\\",\\\"metadata\\\":{\\\"exit_code\\\":2}}\"}}\n"
+    );
+    let events = convert_reader(SourceHarness::Codex, Cursor::new(codex_real)).unwrap();
+    assert_eq!(events.len(), 5);
+    match &events[1].kind {
+        EventKind::ToolCall { target, .. } => {
+            assert_eq!(target.as_deref(), Some("src/engine.rs"));
+        }
+        other => panic!("expected tool_call, got {other:?}"),
+    }
+    match &events[2].kind {
+        EventKind::ToolResult {
+            exit_code,
+            stderr_tail,
+            target,
+            ..
+        } => {
+            assert_eq!(*exit_code, 1);
+            assert_eq!(target.as_deref(), Some("src/engine.rs"));
+            assert!(stderr_tail.contains("apply_patch verification failed"));
+        }
+        other => panic!("expected tool_result, got {other:?}"),
+    }
+    match &events[4].kind {
+        EventKind::ToolResult {
+            exit_code,
+            stderr_tail,
+            ..
+        } => {
+            assert_eq!(*exit_code, 2);
+            assert!(stderr_tail.contains("boom"));
+        }
+        other => panic!("expected tool_result, got {other:?}"),
+    }
+}
