@@ -3,6 +3,10 @@ use crate::audit::{
     AuditConfig, DEFAULT_LOOKAHEAD_EVENTS, DEFAULT_MIN_SAMPLES, RuleVerdict, audit_tapes,
 };
 use crate::engine::{AsyncReflexWorker, run_ndjson_sidecar};
+use crate::mine::{
+    DEFAULT_MINE_MAX_CLUSTERS, DEFAULT_MINE_MIN_TAPES, DEFAULT_MINE_MIN_UNCOVERED_REPEATS,
+    MineConfig, mine_tapes,
+};
 use crate::pack::{CompiledPack, ReflexPack};
 use crate::protocol::{Event, schema_json};
 use crate::replay::{LabeledTape, ReplayGate, TapeLabel, evaluate_corpus};
@@ -78,6 +82,21 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
+    /// Mine historical tapes for uncovered repeating error clusters to feed offline training
+    Mine {
+        #[arg(long)]
+        pack: PathBuf,
+        #[arg(long = "tape", required = true)]
+        tapes: Vec<PathBuf>,
+        #[arg(long, default_value_t = DEFAULT_MINE_MIN_TAPES)]
+        min_tapes: usize,
+        #[arg(long, default_value_t = DEFAULT_MINE_MIN_UNCOVERED_REPEATS)]
+        min_repeats: usize,
+        #[arg(long, default_value_t = DEFAULT_MINE_MAX_CLUSTERS)]
+        max_clusters: usize,
+        #[arg(long)]
+        json: bool,
+    },
     /// Convert harness-specific session logs into standard reflex/v0 tape JSONL
     Convert {
         #[arg(long = "from")]
@@ -126,6 +145,14 @@ fn dispatch(cli: Cli) -> Result<ExitCode, String> {
             min_samples,
             json,
         } => cmd_audit(&pack, &tapes, lookahead, min_samples, json),
+        Commands::Mine {
+            pack,
+            tapes,
+            min_tapes,
+            min_repeats,
+            max_clusters,
+            json,
+        } => cmd_mine(&pack, &tapes, min_tapes, min_repeats, max_clusters, json),
         Commands::Convert {
             from,
             input,
@@ -470,5 +497,55 @@ fn cmd_audit(
         }
     }
 
+    Ok(ExitCode::SUCCESS)
+}
+
+fn cmd_mine(
+    pack_path: &Path,
+    tape_paths: &[PathBuf],
+    min_tapes: usize,
+    min_repeats: usize,
+    max_clusters: usize,
+    as_json: bool,
+) -> Result<ExitCode, String> {
+    let compiled = load_compiled_pack(pack_path)?;
+    let mut tapes = Vec::with_capacity(tape_paths.len());
+    for path in tape_paths {
+        tapes.push(read_tape_events(path)?);
+    }
+    let config = MineConfig {
+        min_tapes,
+        min_uncovered_repeats: min_repeats,
+        max_clusters,
+        ..MineConfig::default()
+    };
+    let report = mine_tapes(&compiled, &tapes, &config).map_err(|e| e.to_string())?;
+    if as_json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
+        );
+    } else {
+        println!(
+            "pack={} tapes={} errors={} uncovered_repeats={} clusters={}",
+            report.pack_id,
+            report.tapes_analyzed,
+            report.total_errors,
+            report.uncovered_repeat_events,
+            report.clusters.len()
+        );
+        for cluster in &report.clusters {
+            println!(
+                "  cluster={} tool={} exit={} tapes={} uncovered_repeats={} sig={} err={}",
+                cluster.cluster_id,
+                cluster.tool,
+                cluster.exit_code,
+                cluster.affected_tapes,
+                cluster.uncovered_repeats,
+                cluster.error_sig,
+                cluster.normalized_error
+            );
+        }
+    }
     Ok(ExitCode::SUCCESS)
 }

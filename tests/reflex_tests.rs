@@ -801,3 +801,302 @@ fn causal_audit_proves_lift_identifies_no_lift_and_flags_backfire() {
     assert_eq!(harmful.verdict, RuleVerdict::PruneHarmful);
     assert_eq!(harmful.receipts.backfire, 5);
 }
+
+#[test]
+fn silent_nonzero_probes_do_not_collide_into_repeated_error_signature() {
+    use reflex::state::extract_error_signature;
+
+    assert!(extract_error_signature("bash", 1, "", "").is_none());
+    assert!(extract_error_signature("bash", 1, "   \n ", "  ").is_none());
+    assert!(extract_error_signature("bash", 0, "ok", "warning").is_none());
+    let sig = extract_error_signature(
+        "bash",
+        1,
+        "",
+        "fatal: a branch named 'feat-123' already exists",
+    )
+    .expect("real stderr should produce signature");
+    let sig2 = extract_error_signature(
+        "bash",
+        1,
+        "",
+        "fatal: a branch named 'feat-999' already exists",
+    )
+    .expect("normalized numbers should collapse into same signature");
+    assert_eq!(sig.signature, sig2.signature);
+
+    let pack = ReflexPack {
+        schema_version: PROTOCOL_VERSION.to_string(),
+        pack_id: "repeat-guard".to_string(),
+        max_rules: 8,
+        max_prompt_chars: 600,
+        rules: vec![ReflexRule {
+            id: "same-error".to_string(),
+            description: "guard".to_string(),
+            condition: Condition::RepeatedErrorSignature {
+                min_count: 2,
+                window_events: 16,
+            },
+            prompt: "Stop repeating the same error.".to_string(),
+            max_lag: 2,
+            refractory_events: 8,
+            max_fires_per_session: 1,
+        }],
+    }
+    .compile()
+    .unwrap();
+
+    let mut state = HiddenState::init(&pack);
+    for seq in 1..=3 {
+        let hint = state
+            .step(
+                &pack,
+                &Event {
+                    seq,
+                    ts_ms: seq * 10,
+                    kind: EventKind::ToolResult {
+                        call_id: format!("rg_{seq}"),
+                        tool: "bash".to_string(),
+                        exit_code: 1,
+                        stdout_tail: String::new(),
+                        stderr_tail: String::new(),
+                        duration_ms: 5,
+                        target: None,
+                    },
+                },
+            )
+            .unwrap();
+        assert!(
+            hint.is_none(),
+            "silent exit-1 probes must not trigger repeated error signature"
+        );
+    }
+}
+
+#[test]
+fn mine_tapes_clusters_uncovered_repeats_and_candidate_gate_filters_noisy_rules() {
+    use reflex::mine::{CandidateGate, MineConfig, mine_tapes, verify_candidate_rule};
+    use reflex::pack::PackError;
+
+    let base_pack = ReflexPack {
+        schema_version: PROTOCOL_VERSION.to_string(),
+        pack_id: "base-pack".to_string(),
+        max_rules: 16,
+        max_prompt_chars: 600,
+        rules: vec![ReflexRule {
+            id: "already-covered-403".to_string(),
+            description: "covered".to_string(),
+            condition: Condition::All {
+                conditions: vec![
+                    Condition::EventKind {
+                        kind: "tool_result".to_string(),
+                    },
+                    Condition::StderrRegex {
+                        pattern: "rate limit exceeded".to_string(),
+                    },
+                ],
+            },
+            prompt: "Use gh api.".to_string(),
+            max_lag: 2,
+            refractory_events: 8,
+            max_fires_per_session: 1,
+        }],
+    }
+    .compile()
+    .unwrap();
+
+    let mut tapes = Vec::new();
+    // 3 tapes with an uncovered repeating error ("pnpm: command not found")
+    // plus a covered repeating error ("rate limit exceeded")
+    for tape_i in 0..3u64 {
+        tapes.push(vec![
+            Event {
+                seq: 1,
+                ts_ms: 100 + tape_i,
+                kind: EventKind::ToolCall {
+                    call_id: "c1".to_string(),
+                    tool: "bash".to_string(),
+                    args: r#"{"command":"pnpm test"}"#.to_string(),
+                    target: None,
+                },
+            },
+            Event {
+                seq: 2,
+                ts_ms: 110 + tape_i,
+                kind: EventKind::ToolResult {
+                    call_id: "c1".to_string(),
+                    tool: "bash".to_string(),
+                    exit_code: 127,
+                    stdout_tail: String::new(),
+                    stderr_tail: "zsh:1: command not found: pnpm".to_string(),
+                    duration_ms: 5,
+                    target: None,
+                },
+            },
+            Event {
+                seq: 3,
+                ts_ms: 120 + tape_i,
+                kind: EventKind::ToolCall {
+                    call_id: "c2".to_string(),
+                    tool: "bash".to_string(),
+                    args: r#"{"command":"pnpm build"}"#.to_string(),
+                    target: None,
+                },
+            },
+            Event {
+                seq: 4,
+                ts_ms: 130 + tape_i,
+                kind: EventKind::ToolResult {
+                    call_id: "c2".to_string(),
+                    tool: "bash".to_string(),
+                    exit_code: 127,
+                    stdout_tail: String::new(),
+                    stderr_tail: "zsh:1: command not found: pnpm".to_string(),
+                    duration_ms: 5,
+                    target: None,
+                },
+            },
+            // Covered error repeated twice should NOT dominate uncovered mining
+            Event {
+                seq: 5,
+                ts_ms: 140 + tape_i,
+                kind: EventKind::ToolResult {
+                    call_id: "c3".to_string(),
+                    tool: "bash".to_string(),
+                    exit_code: 22,
+                    stdout_tail: String::new(),
+                    stderr_tail: "API rate limit exceeded".to_string(),
+                    duration_ms: 5,
+                    target: None,
+                },
+            },
+            Event {
+                seq: 6,
+                ts_ms: 150 + tape_i,
+                kind: EventKind::ToolResult {
+                    call_id: "c4".to_string(),
+                    tool: "bash".to_string(),
+                    exit_code: 22,
+                    stdout_tail: String::new(),
+                    stderr_tail: "API rate limit exceeded".to_string(),
+                    duration_ms: 5,
+                    target: None,
+                },
+            },
+        ]);
+    }
+    // 5 clean tapes with unrelated successful/normal operations
+    for clean_i in 0..5u64 {
+        tapes.push(vec![
+            Event {
+                seq: 1,
+                ts_ms: 200 + clean_i,
+                kind: EventKind::ToolCall {
+                    call_id: "ok1".to_string(),
+                    tool: "bash".to_string(),
+                    args: r#"{"command":"cargo test"}"#.to_string(),
+                    target: None,
+                },
+            },
+            Event {
+                seq: 2,
+                ts_ms: 210 + clean_i,
+                kind: EventKind::ToolResult {
+                    call_id: "ok1".to_string(),
+                    tool: "bash".to_string(),
+                    exit_code: 0,
+                    stdout_tail: "test result: ok".to_string(),
+                    stderr_tail: String::new(),
+                    duration_ms: 50,
+                    target: None,
+                },
+            },
+        ]);
+    }
+
+    let report = mine_tapes(&base_pack, &tapes, &MineConfig::default()).unwrap();
+    assert_eq!(report.tapes_analyzed, 8);
+    assert_eq!(report.clusters.len(), 1);
+    let cluster = &report.clusters[0];
+    assert_eq!(cluster.tool, "bash");
+    assert_eq!(cluster.exit_code, 127);
+    assert_eq!(cluster.affected_tapes, 3);
+    assert_eq!(cluster.uncovered_repeats, 3);
+    assert!(!cluster.sample_args.is_empty());
+    assert!(!cluster.sample_stderr.is_empty());
+
+    // Precise candidate passes offline replay gate with 100% hit rate and 0% FP
+    let good_candidate = ReflexRule {
+        id: "learned-pnpm-path".to_string(),
+        description: "Load PATH or use corepack/homebrew pnpm".to_string(),
+        condition: Condition::All {
+            conditions: vec![
+                Condition::EventKind {
+                    kind: "tool_result".to_string(),
+                },
+                Condition::ToolName {
+                    tool: "bash".to_string(),
+                },
+                Condition::ExitCode { code: 127 },
+                Condition::StderrRegex {
+                    pattern: r"(?i)command not found:\s*pnpm".to_string(),
+                },
+            ],
+        },
+        prompt: "`pnpm` is not on the default non-interactive PATH. Prepend `/opt/homebrew/bin` or check `which pnpm` instead of retrying bare `pnpm`.".to_string(),
+        max_lag: 4,
+        refractory_events: 8,
+        max_fires_per_session: 1,
+    };
+    let good_check = verify_candidate_rule(
+        &base_pack,
+        &good_candidate,
+        &tapes,
+        &cluster.error_sig,
+        &CandidateGate::default(),
+    )
+    .unwrap();
+    assert!(good_check.gate_passed, "expected gate pass: {good_check:?}");
+    assert_eq!(good_check.target_tapes, 3);
+    assert_eq!(good_check.target_hits, 3);
+    assert_eq!(good_check.clean_fp_tapes, 0);
+
+    // Overly broad candidate fires on clean tapes and is rejected by FP gate
+    let noisy_candidate = ReflexRule {
+        id: "too-broad-bash".to_string(),
+        description: "noisy".to_string(),
+        condition: Condition::ToolName {
+            tool: "bash".to_string(),
+        },
+        prompt: "Always interrupt bash.".to_string(),
+        max_lag: 4,
+        refractory_events: 8,
+        max_fires_per_session: 1,
+    };
+    let bad_check = verify_candidate_rule(
+        &base_pack,
+        &noisy_candidate,
+        &tapes,
+        &cluster.error_sig,
+        &CandidateGate::default(),
+    )
+    .unwrap();
+    assert!(!bad_check.gate_passed);
+    assert!(bad_check.false_positive_rate > 0.5);
+    assert!(bad_check.rejection_reason.is_some());
+
+    // Duplicate ID with existing pack is rejected
+    let dup_candidate = ReflexRule {
+        id: "already-covered-403".to_string(),
+        ..good_candidate
+    };
+    let dup_err = verify_candidate_rule(
+        &base_pack,
+        &dup_candidate,
+        &tapes,
+        &cluster.error_sig,
+        &CandidateGate::default(),
+    )
+    .unwrap_err();
+    assert!(matches!(dup_err, PackError::DuplicateRuleId(_)));
+}
