@@ -285,16 +285,8 @@ fn build_digest(event: &Event) -> EventDigest {
             target,
             ..
         } => {
-            let error_sig = if *exit_code != 0 {
-                let sample = if !stderr_tail.trim().is_empty() {
-                    stderr_tail.as_str()
-                } else {
-                    stdout_tail.as_str()
-                };
-                Some(compute_error_signature(tool, *exit_code, sample))
-            } else {
-                None
-            };
+            let error_sig = extract_error_signature(tool, *exit_code, stdout_tail, stderr_tail)
+                .map(|info| info.signature);
             EventDigest {
                 seq: event.seq,
                 kind: event.kind.kind_name().to_string(),
@@ -317,12 +309,38 @@ fn build_digest(event: &Event) -> EventDigest {
     }
 }
 
-fn compute_error_signature(tool: &str, exit_code: i32, raw: &str) -> String {
-    let normalized: String = raw
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ErrorSignatureInfo {
+    pub signature: String,
+    pub normalized_line: String,
+}
+
+/// Extracts a deterministic error signature from a failing tool result.
+/// Returns `None` for zero exit codes or silent non-zero probes (such as `rg`
+/// or `test` returning exit code 1 with no stderr/stdout diagnostic text) so
+/// unrelated silent probes never collide into a false repeated-error cluster.
+pub fn extract_error_signature(
+    tool: &str,
+    exit_code: i32,
+    stdout_tail: &str,
+    stderr_tail: &str,
+) -> Option<ErrorSignatureInfo> {
+    if exit_code == 0 {
+        return None;
+    }
+    let sample = if !stderr_tail.trim().is_empty() {
+        stderr_tail
+    } else if !stdout_tail.trim().is_empty() {
+        stdout_tail
+    } else {
+        return None;
+    };
+    let line = sample
         .lines()
         .rev()
-        .find(|line| !line.trim().is_empty())
-        .unwrap_or("")
+        .map(str::trim)
+        .find(|line| line.chars().any(|c| c.is_alphabetic()))?;
+    let normalized_line: String = line
         .chars()
         .map(|c| {
             if c.is_ascii_digit() {
@@ -333,12 +351,23 @@ fn compute_error_signature(tool: &str, exit_code: i32, raw: &str) -> String {
         })
         .take(120)
         .collect();
+    if normalized_line
+        .chars()
+        .filter(|c| c.is_alphabetic())
+        .count()
+        < 3
+    {
+        return None;
+    }
     let mut hasher = Sha256::new();
     hasher.update(tool.as_bytes());
     hasher.update(exit_code.to_le_bytes());
-    hasher.update(normalized.as_bytes());
+    hasher.update(normalized_line.as_bytes());
     let digest = hasher.finalize();
-    format!("{digest:x}")[..12].to_string()
+    Some(ErrorSignatureInfo {
+        signature: format!("{digest:x}")[..12].to_string(),
+        normalized_line,
+    })
 }
 
 fn truncate_chars(text: &str, max_chars: usize) -> String {
