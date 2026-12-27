@@ -1,6 +1,6 @@
 # Reflex
 
-> A streaming linter for AI agent thread history — zero-LLM, non-blocking, incremental hidden-state hints across any agent harness.
+> A streaming linter for AI agent thread history — zero-LLM, non-blocking submission, incremental hidden-state hints across any agent harness.
 
 <p align="center">
   <a href="https://sutra.ntnl.io/#/s/zccz14/reflex">
@@ -12,47 +12,48 @@
   </a>
 </p>
 
-**Reflex** is a harness-agnostic **thread-history linter** and streaming runtime (`reflex/v0`) that separates **offline LLM conditioning** from **online deterministic reaction**.
+**Reflex** is a harness-agnostic **thread-history linter** and streaming runtime (`reflex/v0`) designed to separate **offline conditioning** from **online deterministic reaction**.
 
-Traditional linters check static source code; outbound stream rules check what a model emits in a single turn; post-hoc analyzers inspect finished logs; online advisors run a second LLM during execution. Reflex instead lints **live cross-turn execution trajectories**—including tool outputs, exit codes, and multi-step state—in flight:
+Traditional linters check static source code; outbound stream rules check what a model emits in a single turn; post-hoc analyzers inspect finished logs; online advisors run a second LLM during execution. Reflex instead lints **live cross-turn execution trajectories**—including tool calls, tool outputs, exit codes, and multi-step state—in flight:
 
-- **Offline (cold path)**: A background model analyzes historical session **tapes** (standardized JSONL event logs) and compiles recurring failure patterns into a declarative **Reflex Pack**. Candidate packs must pass deterministic historical replay (`reflex replay`) before promotion.
-- **Online (hot path)**: A lightweight Rust engine runs parallel to the ReAct loop with **zero LLM calls**, **zero blocking latency**, and a bounded **incremental hidden state** (`h_t`), emitting either silence or one short, freshness-checked hint when a known pitfall trajectory begins.
-- **Post-deployment (causal audit)**: Harnesses withhold a deterministic control fraction of eligible hints (`shadow_withheld`), and `reflex audit` compares Treatment vs. Shadow outcomes to verify whether each rule actually breaks failure loops or should be pruned.
+- **Offline (cold path — architectural design + replay/audit tooling)**: Historical session **tapes** (standardized JSONL event logs) are analyzed offline to author or compile declarative **Reflex Packs**, checked via an optional offline replay diagnostic (`reflex replay`). *(Note: the automated offline LLM rule generator is a design target, not yet shipped in this repository.)*
+- **Online (hot path)**: A lightweight Rust engine runs asynchronously outside the ReAct loop with **zero hot-path LLM calls**, an **asynchronous non-blocking submission/polling interface**, and an incremental sliding-window hidden state (`h_t`), emitting either silence or one short, freshness-checked append-only hint when a configured pitfall pattern matches.
+- **Post-deployment (counterfactual evaluation)**: Reflex supports externally randomized holdouts (`shadow_withheld`) and ships an exploratory audit CLI (`reflex audit`) as a starting point toward rigorous longitudinal RCT evaluation.
+
+> **Epistemic status (`reflex/v0`):** Reflex's core thesis—that offline-compiled, append-only thread-history hints yield positive net end-to-end ROI across real agent workloads—is currently an **unvalidated hypothesis**, not a proven result. Current `v0` replay and audit commands are **exploratory diagnostics** with known statistical and integrity gaps. See [`docs/evaluation-and-falsification.md`](docs/evaluation-and-falsification.md) for the symmetric comparison, falsification criteria, 30–60 day longitudinal RCT protocol, and known `v0` limitations.
 
 ---
 
 ## How Reflex Differs from Existing Approaches
 
-| Approach | What it checks | Execution & latency | Rule origin | Causal lift verification |
+The table below compares **architectural trade-offs**, not proven benchmark superiority. Without head-to-head controlled experiments on identical tasks, models, and budgets, no approach below should be assumed superior in net ROI.
+
+| Approach | What it checks | Execution & latency | Rule origin | Evaluation & holdout support |
 | :--- | :--- | :--- | :--- | :--- |
-| **Code / Repo Linters** (ESLint, Clippy, arch rules) | Static source code and repository artifacts | Synchronous on files/commits; zero LLM | Hand-written static rules | Build/CI pass rate only; blind to runtime agent trajectories |
-| **Outbound Stream Rules** (e.g., `omp` TTSR) | Single-turn outbound model streams (`text`, `thinking`, `toolcall` args, edit/write AST); does not inspect `tool_result` or cross-turn state | In-process inside one harness SDK; synchronous regex/AST (optional post-turn judge); supports mid-stream abort | Built-in style rules, manual `.omp/rules`, or single-session `/omfg` generation (no corpus-wide clean-tape FP gate) | Repeat suppression only; no counterfactual control group or causal pruning |
-| **Post-hoc Session Linters** (e.g., `agent-strace lint`) | Finished session transcripts (fixed loop/retry patterns) | Offline post-mortem / CI; no live intervention | Fixed built-in rules | Diagnostic report only; does not intervene or measure lift |
-| **Pull-based Skills / RAG / Static Manuals** | Docs queried by the agent or preloaded into system prompt | Retrieval tool call or permanent upfront prompt overhead | Manually authored docs / memory | Rarely measured; fails when an agent is inside tunnel vision |
-| **Online Async LLM Advisors** (e.g., `omp` Advisor) | Live transcript deltas via a second LLM agent | Continuous second-LLM inference + file reads; seconds of RTT lag | Live LLM judgment + manual `WATCHDOG.md` | Heuristic noise filters; no counterfactual control group |
-| **Static Harness Hooks / Guardrails** | Single tool call pre/post execution (allow/deny/rewrite) | Synchronous per-call; tied to one harness hook API | Hand-written per-harness scripts | Pass/block logs only; typically stateless |
-| **Reflex** | **Live cross-turn thread history** (`tool_call` + `tool_result` + `h_t`: consecutive failures, recurring error signatures, target churn, lexical signals) | **Harness-agnostic, zero-LLM, non-blocking** sidecar with `max_lag` staleness drop; emits silence or one bounded hint | **Offline LLM reflection** compiled from historical tapes, gated by full-corpus `reflex replay` | **Built-in RCT (`shadow_withheld`) + `reflex audit`**: Treatment vs. Shadow causal lift and automated `KEEP_PROVEN` / `PRUNE_NO_LIFT` / `PRUNE_HARMFUL` verdicts |
+| **Code / Repo Linters** (ESLint, Clippy, arch rules) | Static source code and repository artifacts | Synchronous on files/commits; zero LLM | Hand-written static rules | Build/CI pass rate; blind to non-code runtime behavior trajectories |
+| **Outbound Stream Rules** (e.g., `omp` TTSR) | Single-turn outbound model streams (`text`, `thinking`, `toolcall` args, edit/write AST) + cross-turn repeat suppression; does not inspect `tool_result` failure trajectories | In-process inside one harness SDK; synchronous regex/AST (optional post-turn judge); supports mid-stream abort/discard or non-interrupting reminders (built-in style rules use `interruptMode: never`) | Built-in style rules, manual `.omp/rules`, or single-session `/omfg` generation | No built-in counterfactual control group or end-to-end cost attribution |
+| **Session Analyzers / Watchers** (e.g., `agent-strace`) | Session transcripts and live traces (tool loops, retries, budget/context thresholds) | Offline `lint` / CI, live `watch`, and policy backtest | Built-in detectors + configurable rule thresholds | Diagnostic & backtest telemetry; no built-in session-level RCT ledger |
+| **Pull-based Skills / RAG / Static Manuals** | Docs queried by the agent or preloaded into system prompt | Retrieval tool call or permanent upfront prompt overhead | Manually authored docs / memory | Rarely evaluated via holdouts; pull may fail when an agent enters tunnel vision and does not issue a query |
+| **Online Async LLM Advisors** (e.g., `omp` Advisor) | Transcript deltas reviewed by a second LLM agent with optional read-only tools | Configurable cadence (per-turn, every `N` turns, `agent-end`, or `judgeGate`); adds secondary-model cost and inference RTT | Live LLM judgment + manual `WATCHDOG.md` | Heuristic noise filters; no built-in counterfactual control group |
+| **Static Harness Hooks / Guardrails** | Tool calls pre/post execution (allow/deny/rewrite; can hold state if custom-built) | Synchronous per-call; tied to one harness hook API | Hand-written per-harness scripts | Pass/block logs; harness-specific |
+| **Reflex (`v0` prototype)** | **Live cross-turn thread history** (`tool_call` + `tool_result` + incremental `h_t`: consecutive failures, recurring error signatures, target churn, lexical signals) | **Harness-agnostic, zero-LLM** async sidecar; strictly append-only hint (never rewrites prior history; adds new prompt tokens on subsequent turns) with `max_lag` staleness drop | Declarative `ReflexPack` JSON (designed for offline LLM compilation + `reflex replay` check; generator not yet shipped) | **Supports externally randomized holdouts (`shadow_withheld`)** + exploratory `reflex audit`; full longitudinal RCT protocol specified in [`docs/evaluation-and-falsification.md`](docs/evaluation-and-falsification.md) |
 
 ### Key Architectural Distinctions
 
 1. **Outbound stream rules (`omp` TTSR) vs. cross-turn thread-history linting (Reflex).**
-   `omp`'s Time-Traveling Stream Rules (TTSR) monitor what the model is *generating* within a turn (assistant text, thinking tokens, and edit/write tool arguments via regex or `ast-grep`) and can abort a stream mid-generation. That makes TTSR well suited for code-style enforcement inside `omp` (such as catching `: any` in TypeScript edits). However, TTSR does not evaluate `tool_result` payloads (`exit_code`, `stdout`, `stderr`) or maintain multi-step hidden state across turns, its `/omfg` rule generator validates only against the current session rather than a clean-tape corpus, and it is tightly coupled to `omp`'s session SDK. Reflex operates over the **full cross-turn interaction tape**—including tool results and incremental trajectory state (`h_t`)—stays harness-agnostic via `reflex/v0`, gates rule promotion on corpus-wide historical replay (`reflex replay`), and audits real-world causal lift via randomized holdouts (`reflex audit`).
+   `omp`'s Time-Traveling Stream Rules (TTSR) monitor what the model *emits* within a turn (prose, thinking, edit/write arguments via regex or `ast-grep`), with cross-turn repeat suppression (`once` / `after-gap` / `always`) and either mid-stream abort/discard or non-interrupting `developer`-message reminders. Reflex targets a different observation surface: the **cross-turn interaction tape** including `tool_result` payloads (`exit_code`, `stdout_tail`, `stderr_tail`) and multi-step trajectory state (`h_t`), stays strictly append-only (never aborting or rewriting prior messages), and decouples from any single harness runtime via `reflex/v0`. Both architectures face the same hard empirical question—whether net end-to-end ROI is positive—discussed symmetrically in [`docs/evaluation-and-falsification.md`](docs/evaluation-and-falsification.md).
 
 2. **Code linters check artifacts; Reflex lints execution trajectories.**
-   A code linter checks whether written source files satisfy syntax, type, or dependency rules. It cannot observe runtime behavioral pitfalls across a thread—such as unauthenticated `curl` hitting misleading GitHub API 403 rate limits, repeated edit-fail thrashing on the same target file, or recurring shell/workflow loops outside source compilation. Reflex lints the append-only thread `Event` stream across any harness.
+   A code linter checks whether written source files satisfy syntax, type, or dependency rules. It cannot observe runtime behavioral pitfalls across a thread—such as unauthenticated `curl` hitting misleading GitHub API 403 rate limits, repeated edit-fail thrashing on the same target file, or recurring shell/workflow loops outside source compilation. Reflex operates on the append-only thread `Event` stream across any harness.
 
 3. **Why not Pull-based retrieval or static manuals?**
-   Pull-based retrieval fails at the exact moment an agent enters tunnel vision: the agent does not know what it does not know, so the relevant guidance never enters context. Preloading every known pitfall into the initial system prompt bloats context on clean sessions. Reflex stays silent on clean trajectories and pushes one targeted hint only when an observable pitfall signature occurs.
+   Pull-based retrieval may fail when an agent enters tunnel vision and does not know which query to issue. Preloading every known pitfall into the initial system prompt bloats every turn's context. Reflex aims to inject one targeted hint only when an observable pitfall signature occurs (subject to rule precision; overly broad rules can still false-positive).
 
 4. **Why not an online async LLM advisor?**
-   An online advisor attaches a second LLM to the live session, adding continuous token cost and multi-second inference latency. By the time advice arrives, the primary agent has moved several steps ahead and accumulated stale context. Reflex moves LLM reasoning entirely **offline** to distill recurring failures from historical tapes into deterministic rules. Online evaluation costs zero tokens, never blocks the ReAct loop, and enforces a causal watermark `(based_on_seq, max_lag)` so late hints are dropped (`dropped_stale`) instead of polluting context.
+   An online advisor introduces secondary-model token cost and inference RTT, which can produce stale findings on fast tool loops. Reflex moves rule synthesis offline so runtime evaluation invokes zero LLMs and drops hints whose causal lag exceeds `max_lag` (`dropped_stale`).
 
-5. **Intervening before context rot, and proving lift empirically.**
-   Once a thread accumulates many failed turns (context rot), even a direct steer prompt can suffer delayed relapse a few turns later. Reflex treats this as a measurable engineering constraint rather than an assumption:
-   - **Early, zero-latency triggering**: Sub-millisecond evaluation fires on the first observable pitfall steps before long error trajectories accumulate heavy self-conditioning.
-   - **Offline replay promotion gate (`reflex replay`)**: Candidate packs must pass full-corpus historical replay with near-zero false positives on clean tapes and verified lead-time hits on pitfall tapes before deployment.
-   - **Causal RCT audit (`shadow_withheld` + `reflex audit`)**: Harnesses can withhold a deterministic fraction of eligible fresh hints via `should_shadow_withhold(session_key, reflex_id, shadow_rate)` and log `shadow_withheld`. `reflex audit` compares Treatment vs. Shadow repeat rates, post-error averages, human interrupt rates, and per-exposure receipts (`break_out`, `ignored`, `backfire`, `inconclusive`). Rules that fail to break loops or relapse without lift are flagged `PRUNE_NO_LIFT`; rules that worsen outcomes are flagged `PRUNE_HARMFUL`.
+5. **Falsifiability first: treating attention inertia, context rot, and net ROI as empirical tests.**
+   Once a thread accumulates many failed turns (context rot), even a direct steer prompt can suffer delayed relapse a few turns later. Reflex does not assume its hints work. [`docs/evaluation-and-falsification.md`](docs/evaluation-and-falsification.md) defines four falsifiable hypotheses (with **H2: end-to-end net full cost + task-success non-inferiority against a No-Reflex baseline** as the sole product-level verdict), a 30–60 day pre-registered RCT protocol, mandatory stop/retire rules, and an honest list of current `v0` measurement gaps.
 
 ---
 
@@ -60,22 +61,22 @@ Traditional linters check static source code; outbound stream rules check what a
 
 ```mermaid
 flowchart LR
-    subgraph Offline["Offline Cold Path (Conditioning, Replay Gate & Causal Audit)"]
+    subgraph Offline["Offline Cold Path (Conditioning, Replay Check & Longitudinal Audit)"]
         Logs["Harness Session Logs<br/>(Claude Code / Cybion / Codex)"] --> Convert["reflex convert"]
         Convert --> Tapes["Standard Tape JSONL<br/>(reflex/v0 Events)"]
-        Tapes --> Reflect["Offline LLM Reflection<br/>(compiles candidate ReflexPack)"]
+        Tapes --> Reflect["Offline Conditioning (design target)<br/>authors / compiles candidate ReflexPack"]
         Reflect --> Pack["ReflexPack JSON<br/>(rules + complexity budgets)"]
         Pack --> Validate["reflex validate<br/>(schema + deterministic pack_hash)"]
-        Tapes --> Replay["reflex replay<br/>(clean FP gate + pitfall lead-time)"]
+        Tapes --> Replay["reflex replay<br/>(optional offline detection check)"]
         Validate --> Replay
-        Tapes --> Audit["reflex audit<br/>(Treatment vs Shadow RCT P&L)"]
-        Audit -. "PRUNE_NO_LIFT / PRUNE_HARMFUL" .-> Reflect
+        Tapes --> Audit["External Assignment Ledger +<br/>Longitudinal ITT Analysis / reflex audit"]
+        Audit -. "prune ineffective / harmful rules" .-> Reflect
     end
 
-    subgraph Online["Online Hot Path (Zero-LLM, Non-Blocking Thread Linter)"]
+    subgraph Online["Online Hot Path (Zero-LLM, Non-Blocking Submission Thread Linter)"]
         Harness["Any Agent Harness<br/>(ReAct Loop)"] -- "push_event(Δ_t)" --> Worker["Reflex Sidecar / Worker<br/>step(h_{t-1}, Δ_t) → (h_t, Option&lt;Hint&gt;)"]
-        Worker -- "poll_hint(current_seq)<br/>fresh iff lag ≤ max_lag" --> Gate{"Freshness &<br/>Shadow Holdout"}
-        Gate -- "delivered" --> Harness
+        Worker -- "poll_hint(current_seq)<br/>fresh iff lag ≤ max_lag" --> Gate{"Freshness &<br/>External Holdout Arm"}
+        Gate -- "delivered (append-only)" --> Harness
         Gate -- "hint_feedback<br/>(delivered | dropped_stale | shadow_withheld)" --> Worker
     end
 
@@ -87,13 +88,13 @@ flowchart LR
 
 ## Core Design Principles
 
-1. **Zero LLM, zero blocking at runtime.** The runtime executes in parallel outside the ReAct loop. Event submission (`try_send`) and outbox polling (`try_lock`) never block the main loop and never call an external LLM.
-2. **One action only: silence or one short hint.** A reflex emits either nothing or a concise prompt string bounded by `max_prompt_chars`. It never rewrites tool arguments or takes over tool execution.
-3. **Incremental hidden state decoupled from thread length.** The runtime maintains a serializable, bounded hidden state `h_t` and advances via `(h_{t-1}, Δ_t) -> (h_t, Option<Hint>)` without rescanning full session history.
-4. **Causal watermarks and closed-loop delivery feedback.** Every hint carries `(based_on_seq, max_lag)`. A hint is fresh if and only if `current_seq - based_on_seq <= max_lag`. The harness writes back `hint_feedback(delivered | dropped_stale | shadow_withheld)` so deduplication, refractory cooldown, and causal auditing emerge directly from the event stream.
-5. **Harness-agnostic protocol.** The core `reflex/v0` schema and transition ABI contain no harness-specific primitives. Harnesses integrate through thin stateless adapters (`claude-code`, `cybion`, `codex`) or the NDJSON sidecar.
-6. **Online/offline isomorphism (Tape-first).** Historical log conversion, offline replay gating, online streaming, and post-hoc RCT auditing all consume the exact same `Event` JSONL format.
-7. **Offline conditioning with promotion and pruning gates.** Candidate packs must pass `reflex replay` before promotion and continue to justify their existence under `reflex audit` after deployment.
+1. **Zero LLM, non-blocking submission interface at runtime.** The worker thread runs outside the ReAct loop with `try_send` / `try_lock` interfaces and never calls an external LLM. *(End-to-end latency still includes stdio framing, JSON serialization, and snapshotting; see `docs/evaluation-and-falsification.md` §5.)*
+2. **One action only: silence or one short append-only hint.** A reflex emits either nothing or a concise prompt string bounded by `max_prompt_chars`. It never rewrites prior message history, mutates tool arguments, or takes over tool execution.
+3. **Incremental hidden state decoupled from thread length.** The runtime maintains a serializable incremental hidden state `h_t` (a 64-event ring buffer for window detectors plus session-long counters for `consecutive_failures` and `min_steps`) and advances via `(h_{t-1}, Δ_t) -> (h_t, Option<Hint>)` without rescanning full session history.
+4. **Causal watermarks and delivery feedback.** Every hint carries `(based_on_seq, max_lag)`. A hint is fresh if and only if `current_seq - based_on_seq <= max_lag`. The harness writes back `hint_feedback(delivered | dropped_stale | shadow_withheld)` to track cooldown and holdout labels.
+5. **Harness-agnostic protocol.** The core `reflex/v0` schema and transition ABI contain no harness-specific primitives. Harnesses integrate through stateless converters (`claude-code`, `cybion`, `codex`) or the NDJSON sidecar.
+6. **Shared `Event` JSONL schema across offline and online paths.** Historical log conversion, offline detection replay, online streaming, and post-hoc auditing consume the same `Event` JSONL schema. *(Note: `reflex replay` currently simulates synchronous delivery and validates historical detection rather than live async backlog or counterfactual trajectories.)*
+7. **Falsifiable empirical validation.** Rule packs and the Reflex paradigm itself remain subject to pre-registered longitudinal RCT evaluation and explicit retire/kill criteria documented in [`docs/evaluation-and-falsification.md`](docs/evaluation-and-falsification.md).
 
 ---
 
@@ -114,11 +115,11 @@ Every event in a tape or live stream carries a strictly monotonic sequence numbe
 | `kind` | Key payload fields | Purpose |
 | :--- | :--- | :--- |
 | `session_start` | `goal`, `cwd`, `meta` | Initializes session goal and working directory context. |
-| `user_message` | `text` | Records user instructions and human interventions. |
+| `user_message` | `text` | Records user messages (including ordinary follow-ups and interventions). |
 | `assistant_turn` | `text_tail`, `tool_calls` | Records assistant output tails and planned tool calls. |
 | `tool_call` | `call_id`, `tool`, `args`, `target?` | Records tool invocation arguments and target file/resource. |
 | `tool_result` | `call_id`, `tool`, `exit_code`, `stdout_tail`, `stderr_tail`, `duration_ms`, `target?` | Records execution exit status, output tails, and timing. |
-| `hint_feedback` | `hint_id`, `reflex_id`, `status` | Closes the loop with `delivered`, `dropped_stale`, or `shadow_withheld`. |
+| `hint_feedback` | `hint_id`, `reflex_id`, `status` | Records `delivered`, `dropped_stale`, or `shadow_withheld`. |
 
 Run `reflex schema` to print the machine-readable protocol summary.
 
@@ -137,21 +138,21 @@ Run `reflex schema` to print the machine-readable protocol summary.
 
 ## Declarative Reflex Packs
 
-A **Reflex Pack** is a versioned JSON file compiled into regex automata and bounded rules with a deterministic SHA-256 `pack_hash`. Packs enforce explicit complexity budgets (`max_rules`, default `64`; `max_prompt_chars`, default `600`) and per-rule delivery guards (`max_lag`, `refractory_events`, `max_fires_per_session`).
+A **Reflex Pack** is a versioned JSON file compiled into linear-time Rust `regex` automata and bounded rules with a deterministic SHA-256 `pack_hash`. Packs enforce explicit complexity budgets (`max_rules`, default `64`; `max_prompt_chars`, default `600`) and per-rule delivery guards (`max_lag`, `refractory_events`, `max_fires_per_session`).
 
 ### Supported `Condition` Primitives
 
 - **Event & Tool Matchers**: `event_kind`, `tool_name`, `exit_code`, `exit_non_zero`
 - **Regex Matchers**: `args_regex`, `stdout_regex`, `stderr_regex`, `text_regex`, `cwd_regex`, `goal_regex`
 - **Stateful Trajectory Detectors** (evaluated over incremental `h_t`):
-  - `consecutive_failures` (`min_count`, optional `tool`) — detects repeated tool failures in sequence
-  - `repeated_error_signature` (`min_count`, `window_events`) — detects normalized error signatures recurring in a sliding window
-  - `target_churn` (`min_touches`, `window_events`) — detects repeated edits/touches on the same file or target
-  - `min_steps` (`min_events`) — suppresses early firing until sufficient session progress
-  - `lexical_score` (`terms`, `threshold`, `scope: event | window | goal`) — weighted keyword scoring
+  - `consecutive_failures` (`min_count`, optional `tool`) — independent cumulative counter of consecutive tool failures (not capped by the 64-event ring buffer)
+  - `repeated_error_signature` (`min_count`, `window_events`) — normalized error signatures recurring in the 64-event ring buffer (effective max `64`)
+  - `target_churn` (`min_touches`, `window_events`) — repeated touches on the same target path in the 64-event ring buffer (effective max `64`)
+  - `min_steps` (`min_events`) — session-long monotonic event counter suppressing early firing
+  - `lexical_score` (`terms`, `threshold`, `scope: event | window | goal`) — weighted keyword scoring (`window` scope uses the 64-event ring buffer)
 - **Boolean Combinators**: `all`, `any`, `not`
 
-See [`examples/starter-pack.json`](examples/starter-pack.json) for a complete working example.
+See [`examples/starter-pack.json`](examples/starter-pack.json) for a minimal illustrative example (not production-calibrated).
 
 ---
 
@@ -182,7 +183,7 @@ reflex convert --from claude-code --input session.jsonl --output tape.jsonl
 reflex convert --from cybion --input archive.jsonl --output tape.jsonl
 reflex convert --from codex --input rollout.jsonl --output tape.jsonl
 
-# 3. Run the offline replay promotion gate (zero clean FP + verified pitfall lead-time)
+# 3. Run the optional offline replay detection check over labeled clean + pitfall tapes
 reflex replay \
   --pack examples/starter-pack.json \
   --clean examples/clean-tape.jsonl \
@@ -196,7 +197,7 @@ cat examples/pitfall-tape.jsonl | reflex step --pack examples/starter-pack.json 
 # 5. Run the non-blocking NDJSON sidecar worker parallel to any ReAct loop
 reflex serve --pack examples/starter-pack.json --state thread.state.json
 
-# 6. Audit Treatment vs. Shadow Holdout RCT tapes for causal lift and pruning verdicts
+# 6. Run the exploratory Treatment vs. Shadow audit diagnostic (see docs/evaluation-and-falsification.md §5 for v0 caveats)
 reflex audit \
   --pack examples/starter-pack.json \
   --tape examples/audit-treatment.jsonl \
@@ -210,7 +211,7 @@ All commands that output structured reports (`validate`, `replay`, `audit`) supp
 
 ## Behavioral Contracts
 
-All behavioral contracts in this repository are bound to 100% of scoped `src/**` code via [Sutra](https://github.com/zccz14/sutra) (`sutra.json`) and verified on every pull request with `sutra check`.
+Scoped `src/**` code slices in this repository are bound to behavioral contracts via [Sutra](https://github.com/zccz14/sutra) (`sutra.json`) and checked on every pull request with `sutra check`. *(Code-binding coverage verifies structural contract synchronization, not causal efficacy or experimental validity.)*
 
 ## License
 
