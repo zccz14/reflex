@@ -3107,14 +3107,39 @@ fn session_start_isolates_min_steps_delayed_ack_and_worker_cross_session_outbox(
         !state.delivered_by_rule.contains_key("min-step-rule"),
         "stale ACK from session A must not consume session B delivery budget"
     );
-
-    // MinSteps(3) must NOT fire on session B's 2nd event if no feedback bumped it;
-    // reset once more to test clean MinSteps(3) on event 2 of session C.
-    state
+    assert_eq!(
+        state.session_events, 1,
+        "stale ACK from session A must not advance session B session_events"
+    );
+    let b_first_fail = state
         .step(
             &pack,
             &Event {
                 seq: 6,
+                ts_ms: 55,
+                kind: EventKind::ToolResult {
+                    call_id: "b1".to_string(),
+                    tool: "bash".to_string(),
+                    exit_code: 1,
+                    stdout_tail: String::new(),
+                    stderr_tail: "err".to_string(),
+                    duration_ms: 5,
+                    target: None,
+                },
+            },
+        )
+        .unwrap();
+    assert!(
+        b_first_fail.is_none(),
+        "B's first failure (session_events=2) must not trigger MinSteps(3) after a stale ACK"
+    );
+
+    // Reset once more to verify clean MinSteps(3) isolation on session C.
+    state
+        .step(
+            &pack,
+            &Event {
+                seq: 7,
                 ts_ms: 60,
                 kind: EventKind::SessionStart {
                     goal: "C".to_string(),
@@ -3128,7 +3153,7 @@ fn session_start_isolates_min_steps_delayed_ack_and_worker_cross_session_outbox(
         .step(
             &pack,
             &Event {
-                seq: 7,
+                seq: 8,
                 ts_ms: 70,
                 kind: EventKind::ToolResult {
                     call_id: "c2".to_string(),

@@ -186,10 +186,10 @@ impl HiddenState {
                 reflex_id,
                 status,
             } => {
-                self.session_events = self.session_events.saturating_add(1);
                 if self.session_epoch > 0 && !self.current_session_hints.contains(hint_id) {
                     return Ok(None);
                 }
+                self.session_events = self.session_events.saturating_add(1);
                 self.clear_in_flight_if_matches(reflex_id, hint_id);
                 match status {
                     HintFeedbackStatus::Delivered => {
