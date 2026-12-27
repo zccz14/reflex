@@ -24,7 +24,9 @@ enum WorkerCommand {
 
 pub struct AsyncReflexWorker {
     tx: Option<SyncSender<WorkerCommand>>,
-    outbox: Arc<Mutex<VecDeque<Hint>>>,
+    outbox: Arc<Mutex<VecDeque<(u64, Hint)>>>,
+    accepted_epoch: Arc<AtomicU64>,
+    seen_any_event: Arc<AtomicBool>,
     stop_flag: Arc<AtomicBool>,
     evicted_hints: Arc<AtomicU64>,
     dropped_events: Arc<AtomicU64>,
@@ -49,9 +51,19 @@ impl AsyncReflexWorker {
             None => HiddenState::init(&pack),
         };
 
+        let initial_epoch = state.session_epoch;
+        let initial_seen = state.total_events > 0;
         let initial_evicted = state.evicted_hints;
-        let outbox = Arc::new(Mutex::new(std::mem::take(&mut state.outbox)));
+        let initial_outbox: VecDeque<(u64, Hint)> = std::mem::take(&mut state.outbox)
+            .into_iter()
+            .map(|h| (initial_epoch, h))
+            .collect();
+        let outbox = Arc::new(Mutex::new(initial_outbox));
         let worker_outbox = Arc::clone(&outbox);
+        let accepted_epoch = Arc::new(AtomicU64::new(initial_epoch));
+        let worker_accepted_epoch = Arc::clone(&accepted_epoch);
+        let seen_any_event = Arc::new(AtomicBool::new(initial_seen));
+        let worker_seen_any = Arc::clone(&seen_any_event);
         let stop_flag = Arc::new(AtomicBool::new(false));
         let worker_stop = Arc::clone(&stop_flag);
         let evicted_hints = Arc::new(AtomicU64::new(initial_evicted));
@@ -72,26 +84,29 @@ impl AsyncReflexWorker {
                 match cmd {
                     WorkerCommand::Step(event) => {
                         let is_session_reset = matches!(event.kind, EventKind::SessionStart { .. })
-                            && hidden.total_events > 0;
+                            && hidden.session_events > 0;
                         if let Ok(maybe_hint) = hidden.step(&active_pack, &event) {
+                            let current_epoch = hidden.session_epoch;
                             if is_session_reset && let Ok(mut guard) = worker_outbox.lock() {
-                                guard.clear();
+                                guard.retain(|(ep, _)| *ep >= current_epoch);
                             }
                             if let Some(hint) = maybe_hint {
                                 hidden.outbox.clear();
                                 if let Ok(mut guard) = worker_outbox.lock() {
                                     if guard.len() >= crate::state::MAX_OUTBOX_HINTS
-                                        && let Some(evicted) = guard.pop_front()
+                                        && let Some((evicted_epoch, evicted)) = guard.pop_front()
                                     {
-                                        hidden.clear_in_flight_if_matches(
-                                            &evicted.reflex_id,
-                                            &evicted.hint_id,
-                                        );
+                                        if evicted_epoch == current_epoch {
+                                            hidden.clear_in_flight_if_matches(
+                                                &evicted.reflex_id,
+                                                &evicted.hint_id,
+                                            );
+                                        }
                                         hidden.evicted_hints =
                                             hidden.evicted_hints.saturating_add(1);
                                         worker_evicted.fetch_add(1, Ordering::Relaxed);
                                     }
-                                    guard.push_back(hint);
+                                    guard.push_back((current_epoch, hint));
                                 }
                             }
                         }
@@ -111,8 +126,15 @@ impl AsyncReflexWorker {
                         }
                         if replay_result.is_ok() {
                             active_pack = next_pack;
-                            let fresh_outbox = std::mem::take(&mut rebuilt.outbox);
+                            let rebuilt_epoch = rebuilt.session_epoch;
+                            let fresh_outbox: VecDeque<(u64, Hint)> =
+                                std::mem::take(&mut rebuilt.outbox)
+                                    .into_iter()
+                                    .map(|h| (rebuilt_epoch, h))
+                                    .collect();
                             worker_evicted.store(rebuilt.evicted_hints, Ordering::Relaxed);
+                            worker_accepted_epoch.store(rebuilt_epoch, Ordering::Release);
+                            worker_seen_any.store(rebuilt.total_events > 0, Ordering::Release);
                             hidden = rebuilt;
                             if let Ok(mut guard) = worker_outbox.lock() {
                                 *guard = fresh_outbox;
@@ -122,8 +144,13 @@ impl AsyncReflexWorker {
                     }
                     WorkerCommand::Snapshot(reply) => {
                         let mut copy = hidden.clone();
+                        let current_epoch = hidden.session_epoch;
                         if let Ok(guard) = worker_outbox.lock() {
-                            copy.outbox = guard.clone();
+                            copy.outbox = guard
+                                .iter()
+                                .filter(|(ep, _)| *ep == current_epoch)
+                                .map(|(_, h)| h.clone())
+                                .collect();
                         }
                         let _ = reply.send(copy.to_bytes());
                     }
@@ -135,6 +162,8 @@ impl AsyncReflexWorker {
         Ok(Self {
             tx: Some(tx),
             outbox,
+            accepted_epoch,
+            seen_any_event,
             stop_flag,
             evicted_hints,
             dropped_events,
@@ -155,8 +184,18 @@ impl AsyncReflexWorker {
             self.dropped_events.fetch_add(1, Ordering::Relaxed);
             return false;
         };
+        let is_session_start = matches!(event.kind, EventKind::SessionStart { .. });
         match tx.try_send(WorkerCommand::Step(event)) {
-            Ok(()) => true,
+            Ok(()) => {
+                if is_session_start {
+                    if self.seen_any_event.swap(true, Ordering::AcqRel) {
+                        self.accepted_epoch.fetch_add(1, Ordering::Release);
+                    }
+                } else {
+                    self.seen_any_event.store(true, Ordering::Release);
+                }
+                true
+            }
             Err(TrySendError::Full(_)) | Err(TrySendError::Disconnected(_)) => {
                 self.dropped_events.fetch_add(1, Ordering::Relaxed);
                 false
@@ -171,8 +210,12 @@ impl AsyncReflexWorker {
                 dropped_stale: Vec::new(),
             };
         };
+        let live_epoch = self.accepted_epoch.load(Ordering::Acquire);
         let mut dropped_stale = Vec::new();
-        while let Some(front) = guard.pop_front() {
+        while let Some((ep, front)) = guard.pop_front() {
+            if ep < live_epoch {
+                continue;
+            }
             if front.is_fresh_at(current_seq) {
                 return PollResult {
                     hint: Some(front),

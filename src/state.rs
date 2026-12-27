@@ -2,7 +2,7 @@ use crate::pack::{CompiledCondition, CompiledPack, CompiledRule, LexicalScope};
 use crate::protocol::{Event, EventKind, Hint, HintFeedbackStatus};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 
 pub const MAX_WINDOW_EVENTS: usize = 64;
@@ -88,6 +88,12 @@ pub struct HiddenState {
     pub outbox: VecDeque<Hint>,
     #[serde(default)]
     pub evicted_hints: u64,
+    #[serde(default)]
+    pub session_epoch: u64,
+    #[serde(default)]
+    pub session_events: u64,
+    #[serde(default)]
+    pub current_session_hints: BTreeSet<String>,
 }
 
 impl HiddenState {
@@ -107,6 +113,9 @@ impl HiddenState {
             window: VecDeque::with_capacity(MAX_WINDOW_EVENTS),
             outbox: VecDeque::with_capacity(MAX_OUTBOX_HINTS),
             evicted_hints: 0,
+            session_epoch: 0,
+            session_events: 0,
+            current_session_hints: BTreeSet::new(),
         }
     }
 
@@ -150,16 +159,20 @@ impl HiddenState {
 
         match &event.kind {
             EventKind::SessionStart { goal, cwd, .. } => {
-                if self.total_events > 1 {
+                if self.session_events > 0 {
+                    self.session_epoch = self.session_epoch.saturating_add(1);
+                    self.session_events = 1;
                     self.consecutive_failures_all = 0;
                     self.consecutive_failures_by_tool.clear();
                     self.delivered_by_rule.clear();
                     self.in_flight_by_rule.clear();
+                    self.current_session_hints.clear();
                     self.window.clear();
                     self.outbox.clear();
                     self.session_goal = goal.clone();
                     self.session_cwd = cwd.clone();
                 } else {
+                    self.session_events = 1;
                     if !goal.is_empty() {
                         self.session_goal = goal.clone();
                     }
@@ -173,6 +186,10 @@ impl HiddenState {
                 reflex_id,
                 status,
             } => {
+                self.session_events = self.session_events.saturating_add(1);
+                if self.session_epoch > 0 && !self.current_session_hints.contains(hint_id) {
+                    return Ok(None);
+                }
                 self.clear_in_flight_if_matches(reflex_id, hint_id);
                 match status {
                     HintFeedbackStatus::Delivered => {
@@ -193,6 +210,7 @@ impl HiddenState {
             EventKind::ToolResult {
                 tool, exit_code, ..
             } => {
+                self.session_events = self.session_events.saturating_add(1);
                 if *exit_code != 0 {
                     self.consecutive_failures_all = self.consecutive_failures_all.saturating_add(1);
                     let entry = self
@@ -207,7 +225,9 @@ impl HiddenState {
             }
             EventKind::UserMessage { .. }
             | EventKind::AssistantTurn { .. }
-            | EventKind::ToolCall { .. } => {}
+            | EventKind::ToolCall { .. } => {
+                self.session_events = self.session_events.saturating_add(1);
+            }
         }
 
         let digest = build_digest(event);
@@ -231,6 +251,7 @@ impl HiddenState {
                 };
                 self.in_flight_by_rule
                     .insert(rule.id.clone(), hint.hint_id.clone());
+                self.current_session_hints.insert(hint.hint_id.clone());
                 if self.outbox.len() >= MAX_OUTBOX_HINTS
                     && let Some(evicted) = self.outbox.pop_front()
                 {
@@ -465,7 +486,7 @@ pub(crate) fn eval_condition(cond: &CompiledCondition, state: &HiddenState, even
                 .count();
             touches >= *min_touches as usize
         }
-        CompiledCondition::MinSteps(min_events) => state.total_events >= *min_events,
+        CompiledCondition::MinSteps(min_events) => state.session_events >= *min_events,
         CompiledCondition::LexicalScore {
             terms,
             threshold,

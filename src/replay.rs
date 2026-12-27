@@ -62,12 +62,28 @@ pub fn replay_tape(
     pack: &CompiledPack,
     tape: &LabeledTape,
 ) -> Result<TapeReplayOutcome, StateError> {
+    let mut prev_orig_seq: Option<u64> = None;
+    for event in &tape.events {
+        if let Some(last) = prev_orig_seq
+            && event.seq <= last
+        {
+            return Err(StateError::NonMonotonicSeq {
+                last_seq: last,
+                incoming_seq: event.seq,
+            });
+        }
+        prev_orig_seq = Some(event.seq);
+    }
+
     let mut state = HiddenState::init(pack);
     let mut delivered_hints = Vec::new();
     let mut dropped_stale = 0usize;
     let mut internal_to_orig_seq: BTreeMap<u64, u64> = BTreeMap::new();
 
     for event in &tape.events {
+        if matches!(event.kind, EventKind::HintFeedback { .. }) {
+            continue;
+        }
         let orig_seq = event.seq;
         let mut normalized = event.clone();
         if let Some(last) = state.last_seq

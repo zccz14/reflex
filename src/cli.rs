@@ -444,6 +444,9 @@ fn cmd_audit(
     min_samples: usize,
     as_json: bool,
 ) -> Result<ExitCode, String> {
+    if min_samples == 0 {
+        return Err("--min-samples must be >= 1".to_string());
+    }
     let compiled = load_compiled_pack(pack_path)?;
     let mut tapes = Vec::with_capacity(tape_paths.len());
     for path in tape_paths {
