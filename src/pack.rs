@@ -370,6 +370,15 @@ fn compile_condition(rule_id: &str, condition: &Condition) -> Result<CompiledCon
                         .to_string(),
                 });
             }
+            if *window_events > crate::state::MAX_WINDOW_EVENTS {
+                return Err(PackError::InvalidThreshold {
+                    rule_id: rule_id.to_string(),
+                    message: format!(
+                        "repeated_error_signature.window_events ({window_events}) exceeds MAX_WINDOW_EVENTS ({})",
+                        crate::state::MAX_WINDOW_EVENTS
+                    ),
+                });
+            }
             Ok(CompiledCondition::RepeatedErrorSignature {
                 min_count: *min_count,
                 window_events: *window_events,
@@ -383,6 +392,15 @@ fn compile_condition(rule_id: &str, condition: &Condition) -> Result<CompiledCon
                 return Err(PackError::InvalidThreshold {
                     rule_id: rule_id.to_string(),
                     message: "target_churn min_touches and window_events must be >= 1".to_string(),
+                });
+            }
+            if *window_events > crate::state::MAX_WINDOW_EVENTS {
+                return Err(PackError::InvalidThreshold {
+                    rule_id: rule_id.to_string(),
+                    message: format!(
+                        "target_churn.window_events ({window_events}) exceeds MAX_WINDOW_EVENTS ({})",
+                        crate::state::MAX_WINDOW_EVENTS
+                    ),
                 });
             }
             Ok(CompiledCondition::TargetChurn {

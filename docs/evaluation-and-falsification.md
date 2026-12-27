@@ -107,29 +107,32 @@ The following checklist is an **entry gate**, not optional guidance. Formal RCT 
 
 ---
 
-## 5. Known Measurement & Implementation Gaps in Current `reflex/v0`
+## 5. Measurement Hardening Status & Remaining Gaps in `reflex/v0`
 
-In keeping with strict falsifiability, the current `reflex/v0` codebase has concrete gaps that **disqualify it from being used as a standalone causal proof engine today**:
+In keeping with strict falsifiability, `reflex/v0` distinguishes between **hardening fixes landed in this codebase** and **remaining gaps that still prevent standalone causal proof of H2 today**:
 
-1. **No built-in assignment enforcement (`src/protocol.rs`, `src/engine.rs`, `src/cli.rs`)**:
-   - `should_shadow_withhold` is an uncalled library helper; `reflex serve` performs no randomization, maintains no assignment ledger, and does not perform prompt injection. `reflex audit` blindly trusts externally supplied `delivered`/`shadow_withheld` labels.
-2. **Audit integrity & statistical flaws (`src/audit.rs`)**:
-   - Does not deduplicate repeated tapes or exposures, does not verify `pack_hash` or real hint provenance, and accepts arbitrary unknown rule IDs. Passing two example tapes five times each produces `KEEP_PROVEN` (`z = 3.162`) from only two underlying sessions.
-   - Re-uses the rule's own `eval_condition` as the outcome judge (stateful conditions like `consecutive_failures` or `target_churn` can stay true on the next valid step and misclassify recovery as `ignored`), treats abandoned/truncated sessions with no subsequent events as non-repeats, counts unrelated tool successes or human rescues as `break_out`, and sets `triggered_on_error` from the event immediately preceding `hint_feedback` rather than `based_on_seq`.
-   - `break_out` currently requires `!repeated_in_session`, which makes "short-window `break_out` followed by delayed relapse" impossible to express in current receipts; short-window vs. full-session exposure outcomes are not exported separately.
-   - Pooled metrics average raw exposures across rules (vulnerable to Simpson's Paradox) and clip `estimated_prevented_repeats` with `.max(0.0)`.
-   - Default `DEFAULT_MIN_SAMPLES = 5` is far too small for a normal `z`-test, and `backfire_rate > 0.15` can emit `PRUNE_HARMFUL` with zero Shadow samples. **All `v0` `reflex audit` verdicts must be treated as exploratory signals only.**
-3. **Replay diagnostic loopholes (`src/replay.rs`, `src/cli.rs`)**:
-   - Accepts empty clean/pitfall corpora (`PASS` with 0 tapes), credits any firing rule on a pitfall tape regardless of fault match, allows `based_on_seq <= correction_seq` (firing on the user's correction message with `lead = 0`), does not gate on positive lead time, and is not enforced by `reflex serve`.
-   - Simulates synchronous immediate polling/delivery and renumbers sequence IDs, so it verifies historical *detection* only—not async backlog/staleness or post-intervention counterfactual trajectories.
-4. **Runtime silent-drop & state-reset bugs (`src/engine.rs`, `src/state.rs`, `src/pack.rs`)**:
-   - If more than `MAX_OUTBOX_HINTS` (16) hints accumulate without polling, evicted hints leave their rules suppressed in `in_flight` with no feedback path.
-   - Duplicate `seq` events can return `accepted: true` from `push_event` while being ignored by `step`; reusing a worker across a new `session_start` does not reset per-session fire counts or refractory cooldowns.
-   - Queue saturation during `Drop` can fail to enqueue `Shutdown` before `join()`.
-   - Ring-buffer history is fixed at 64 events (affecting sliding-window detectors `repeated_error_signature`, `target_churn`, and `window`-scoped `lexical_score`, where `window_events > 64` silently inspects at most 64 events; by contrast, `consecutive_failures` is an independent cumulative failure counter and `min_steps` is a session-long event counter), and per-tool counters grow with distinct tool names.
-5. **Adapter & label noise (`src/adapter.rs`)**:
+### 5.1 Hardened in Current `reflex/v0`
+1. **Audit integrity, small-sample inference, and aggregation (`src/audit.rs`, `src/cli.rs`)**:
+   - Splits multi-session tapes on `SessionStart` boundaries, verifies `session_start.meta["pack_hash"]` *before* deduplication (so mismatched-pack tapes never poison valid session keys), deduplicates sessions by `session_id` or event-stream SHA-256, and skips unknown `reflex_id`, blank `hint_id`, and duplicate `(reflex_id, hint_id)` `Delivered`/`ShadowWithheld` exposures *before* stepping hidden state.
+   - Replaces small-sample normal `z`-only gating with an exact one-sided Fisher's exact test (`fisher_p_value`, with `1e-12` numerical boundary tolerance), raises `DEFAULT_MIN_SAMPLES` to `30` (clamping `min_samples` to `>= 1` and rejecting `--min-samples 0` in CLI), uses exact integer cross-multiplication for lift/backfire thresholds, requires both valid Treatment and valid Shadow samples before issuing `KeepProven` or `PruneHarmful` (zero-Shadow backfire stays `Collecting`), and rejects false positives such as `0/30` vs. `3/30` (`p ≈ 0.119`).
+   - Adds equal-weight `stratified_repeat_reduction` alongside pooled `repeat_rate_reduction` to expose Simpson's Paradox, and keeps `estimated_prevented_repeats` signed (no `.max(0.0)` clipping).
+   - Separates `truncated` exposures (`observed_post_events == 0`, excluded from repeat-rate denominators), `delayed_relapse` (clean in short window, relapsed later in session), short-window vs. full-session repeat rates, and pre-human-rescue `break_out`; attributes `triggered_on_error` in order `hint_id -> latest_emitted_by_rule -> None` from emitted hints (defaulting unknown attribution to `None` so single post-errors are not mislabeled as backfire); and uses recursive freshness evaluation across `All` / `Any` / `Not(Not(_))` so stale stateful counters or window lexical scores do not misclassify clean follow-ups as `re_matched`.
+2. **Replay promotion gate loopholes (`src/replay.rs`)**:
+   - Validates strict monotonicity of original tape sequence numbers (rejecting out-of-order or duplicate `seq` with `NonMonotonicSeq`), ignores historical embedded `HintFeedback` during candidate replay, rejects empty corpora (`clean == 0 && pitfall == 0`) and zero-pitfall corpora when `min_hit_rate > 0.0`, requires strictly positive lead (`based_on_seq < correction_seq`), and preserves original `based_on_seq` mapping without synthetic-feedback drift.
+3. **Runtime silent-drop, window validation, and session isolation (`src/protocol.rs`, `src/pack.rs`, `src/state.rs`, `src/engine.rs`)**:
+   - Adds deterministic root-session holdout bucketing (`should_shadow_withhold_session`) alongside per-rule `should_shadow_withhold`.
+   - Rejects `RepeatedErrorSignature.window_events` and `TargetChurn.window_events` exceeding `MAX_WINDOW_EVENTS` (64) at pack compile time.
+   - Clears matching `in_flight_by_rule` entries and increments `evicted_hints` when the 16-slot outbox evicts an unpolled hint; isolates sessions via `session_epoch`, `session_events` (used by `MinSteps`), `current_session_hints` (ignoring stale cross-session ACKs), and `AsyncReflexWorker` epoch-tagged outbox filtering (preventing session A hints from leaking after session B's `SessionStart`); tracks `dropped_events` on queue saturation; and fixes `AsyncReflexWorker::drop` shutdown with an atomic stop flag + channel drop so saturated queues never deadlock `join()`.
+
+### 5.2 Remaining Gaps (Still Disqualifying Standalone H2 Proof Today)
+1. **No built-in pre-exposure assignment ledger (`src/protocol.rs`, `src/engine.rs`, `src/cli.rs`)**:
+   - `should_shadow_withhold` and `should_shadow_withhold_session` are library helpers; `reflex serve` performs no randomization, maintains no immutable pre-exposure assignment ledger, and does not perform prompt injection. `reflex audit` still relies on externally supplied `delivered`/`shadow_withheld` feedback rather than joining against an independent assignment ledger.
+2. **Async trigger attribution & outcome-judge coupling (`src/audit.rs`, `src/replay.rs`)**:
+   - Because `HintFeedback` events do not carry `based_on_seq` or an independent trigger record, `reflex audit` reconstructs `triggered_on_error` via `hint_id -> latest_emitted_by_rule -> None` while re-stepping the pack over the tape; when external harnesses rewrite `hint_id` or emit feedback asynchronously across out-of-band schedules that diverge from synchronous stepping, attribution falls back to `latest_emitted_by_rule` or `None` (conservative backfire handling).
+   - While recursive freshness filtering removes stale-counter carryover and separates truncated/delayed-relapse/human-rescue states, `reflex audit` still evaluates recurrence using the rule's own compiled condition rather than an independent blinded task/fault judge. **All `v0` `reflex audit` verdicts remain exploratory diagnostics, not confirmatory RCT proof.**
+   - `reflex replay` still verifies historical *detection* under synchronous polling rather than async backlog/staleness or counterfactual post-intervention trajectories, and is not enforced by `reflex serve`.
+3. **Adapter & label noise (`src/adapter.rs`)**:
    - Unstructured JSON errors without an explicit exit code (e.g., `{"error":"time out"}`) can parse as `exit_code = 0`, while benign output containing strings like `SyntaxError:` can parse as `exit_code = 1`.
-   - Non-numeric timestamps and tool durations can default to `0`, and malformed lines are silently skipped.
-   - Counting `user_message` events conflates ordinary user follow-ups with genuine human error rescues.
-6. **End-to-end session telemetry missing**:
+   - Non-numeric timestamps and tool durations can default to `0`, malformed lines are silently skipped, and counting `user_message` events conflates ordinary user follow-ups with genuine human error rescues.
+4. **End-to-end H2 billing telemetry & offline LLM generator (H4) missing**:
    - `reflex/v0` tapes do not yet record provider-billed tokens, cache hit rates, USD spend, wall-clock duration, or blinded task-completion labels required for H2, and the offline LLM rule generator (H4) is not yet implemented in this repository.
