@@ -106,6 +106,24 @@ pub fn should_shadow_withhold(session_key: &str, reflex_id: &str, shadow_rate: f
     unit < shadow_rate
 }
 
+pub fn should_shadow_withhold_session(root_session_key: &str, shadow_rate: f64) -> bool {
+    if !shadow_rate.is_finite() || shadow_rate <= 0.0 {
+        return false;
+    }
+    if shadow_rate >= 1.0 {
+        return true;
+    }
+    let mut hasher = Sha256::new();
+    hasher.update(b"session::");
+    hasher.update(root_session_key.as_bytes());
+    let digest = hasher.finalize();
+    let sample = u64::from_be_bytes([
+        digest[0], digest[1], digest[2], digest[3], digest[4], digest[5], digest[6], digest[7],
+    ]);
+    let unit = (sample as f64) / (u64::MAX as f64);
+    unit < shadow_rate
+}
+
 impl EventKind {
     pub fn kind_name(&self) -> &'static str {
         match self {

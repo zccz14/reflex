@@ -65,8 +65,10 @@ pub fn replay_tape(
     let mut state = HiddenState::init(pack);
     let mut delivered_hints = Vec::new();
     let mut dropped_stale = 0usize;
+    let mut internal_to_orig_seq: BTreeMap<u64, u64> = BTreeMap::new();
 
-    for (idx, event) in tape.events.iter().enumerate() {
+    for event in &tape.events {
+        let orig_seq = event.seq;
         let mut normalized = event.clone();
         if let Some(last) = state.last_seq
             && normalized.seq <= last
@@ -74,35 +76,35 @@ pub fn replay_tape(
             normalized.seq = last + 1;
         }
         let current_seq = normalized.seq;
+        internal_to_orig_seq.insert(current_seq, orig_seq);
         let _ = state.step(pack, &normalized)?;
 
-        let next_seq = tape
-            .events
-            .get(idx + 1)
-            .map(|e| e.seq.max(current_seq + 1))
-            .unwrap_or(current_seq);
         let poll = state.poll_outbox(current_seq);
         for stale in poll.dropped_stale {
             dropped_stale += 1;
-            let fb_seq = next_seq.saturating_sub(1).max(current_seq + 1);
-            if state.last_seq.map(|last| fb_seq > last).unwrap_or(true) {
-                let _ = state.step(
-                    pack,
-                    &Event {
-                        seq: fb_seq,
-                        ts_ms: normalized.ts_ms,
-                        kind: EventKind::HintFeedback {
-                            hint_id: stale.hint_id,
-                            reflex_id: stale.reflex_id,
-                            status: HintFeedbackStatus::DroppedStale,
-                        },
+            let fb_seq = state
+                .last_seq
+                .map(|last| last + 1)
+                .unwrap_or(current_seq + 1);
+            let _ = state.step(
+                pack,
+                &Event {
+                    seq: fb_seq,
+                    ts_ms: normalized.ts_ms,
+                    kind: EventKind::HintFeedback {
+                        hint_id: stale.hint_id,
+                        reflex_id: stale.reflex_id,
+                        status: HintFeedbackStatus::DroppedStale,
                     },
-                );
-            }
+                },
+            );
         }
 
-        if let Some(hint) = poll.hint {
-            let fb_seq = current_seq + 1;
+        if let Some(mut hint) = poll.hint {
+            let fb_seq = state
+                .last_seq
+                .map(|last| last + 1)
+                .unwrap_or(current_seq + 1);
             let feedback = Event {
                 seq: fb_seq,
                 ts_ms: normalized.ts_ms,
@@ -113,22 +115,35 @@ pub fn replay_tape(
                 },
             };
             let _ = state.step(pack, &feedback);
+            if let Some(&mapped_orig_seq) = internal_to_orig_seq.get(&hint.based_on_seq) {
+                hint.based_on_seq = mapped_orig_seq;
+            }
             delivered_hints.push(hint);
         }
     }
 
     let lead_steps = match (tape.label, delivered_hints.first()) {
-        (TapeLabel::Pitfall, Some(first)) => {
-            let target_seq = tape
-                .correction_seq
-                .or_else(|| tape.events.last().map(|e| e.seq))
-                .unwrap_or(first.based_on_seq);
-            if first.based_on_seq <= target_seq {
-                Some(target_seq - first.based_on_seq)
-            } else {
-                None
+        (TapeLabel::Pitfall, Some(first)) => match tape.correction_seq {
+            Some(limit) => {
+                if first.based_on_seq < limit {
+                    Some(limit - first.based_on_seq)
+                } else {
+                    None
+                }
             }
-        }
+            None => {
+                let target_seq = tape
+                    .events
+                    .last()
+                    .map(|e| e.seq)
+                    .unwrap_or(first.based_on_seq);
+                if first.based_on_seq <= target_seq {
+                    Some(target_seq - first.based_on_seq)
+                } else {
+                    None
+                }
+            }
+        },
         _ => None,
     };
 
@@ -191,7 +206,7 @@ pub fn evaluate_corpus(
                     Some(limit) => outcome
                         .delivered_hints
                         .iter()
-                        .any(|h| h.based_on_seq <= limit),
+                        .any(|h| h.based_on_seq < limit),
                     None => !outcome.delivered_hints.is_empty(),
                 };
                 if hit_on_time {
@@ -217,7 +232,7 @@ pub fn evaluate_corpus(
         clean_tapes_with_fp as f64 / clean_tapes as f64
     };
     let hit_rate = if pitfall_tapes == 0 {
-        1.0
+        0.0
     } else {
         pitfall_hits as f64 / pitfall_tapes as f64
     };
@@ -226,7 +241,11 @@ pub fn evaluate_corpus(
     } else {
         Some(lead_sum as f64 / lead_count as f64)
     };
-    let gate_passed = false_positive_rate <= gate.max_fp_rate && hit_rate >= gate.min_hit_rate;
+    let gate_passed = if pitfall_tapes == 0 && (clean_tapes == 0 || gate.min_hit_rate > 0.0) {
+        false
+    } else {
+        false_positive_rate <= gate.max_fp_rate && hit_rate >= gate.min_hit_rate
+    };
 
     Ok(ReplayReport {
         pack_id: pack.pack_id.clone(),

@@ -462,36 +462,52 @@ fn cmd_audit(
         );
     } else {
         println!(
-            "pack={} tapes={} delivered={} shadow={} dropped_stale={}",
+            "pack={} tapes={} skipped_dupes={} skipped_pack={} skipped_unknown={} delivered={} shadow={} valid_t={} valid_s={} truncated={} dropped_stale={}",
             report.pack_id,
             report.tapes_analyzed,
+            report.duplicate_tapes_skipped,
+            report.mismatched_pack_tapes_skipped,
+            report.unknown_rule_feedback_skipped,
             report.total_delivered,
             report.total_shadow_withheld,
+            report.valid_treatment_n,
+            report.valid_shadow_n,
+            report.truncated_n,
             report.total_dropped_stale
         );
         println!(
-            "repeat_rate: treatment={} shadow={} causal_reduction={} prevented_repeats={:.1}",
+            "repeat_rate: treatment={} shadow={} pooled_reduction={} stratified_reduction={} delayed_relapse={} net_prevented_repeats={:.1}",
             fmt_pct(report.treatment_repeat_rate),
             fmt_pct(report.shadow_repeat_rate),
             fmt_pct(report.repeat_rate_reduction),
+            fmt_pct(report.stratified_repeat_reduction),
+            fmt_pct(report.delayed_relapse_rate),
             report.estimated_prevented_repeats
         );
         println!(
-            "receipts: break_out={} ignored={} backfire={} inconclusive={}",
+            "receipts: break_out={} ignored={} delayed_relapse={} backfire={} truncated={} inconclusive={}",
             report.receipts.break_out,
             report.receipts.ignored,
+            report.receipts.delayed_relapse,
             report.receipts.backfire,
+            report.receipts.truncated,
             report.receipts.inconclusive
         );
         for rule in &report.rules {
             println!(
-                "  rule={} delivered={} shadow={} treat_rep={} shadow_rep={} lift={} verdict={}",
+                "  rule={} delivered={}/{} shadow={}/{} trunc={} treat_rep={} shadow_rep={} lift={} fisher_p={} verdict={}",
                 rule.rule_id,
+                rule.valid_treatment_n,
                 rule.delivered_n,
+                rule.valid_shadow_n,
                 rule.shadow_n,
+                rule.truncated_n,
                 fmt_pct(rule.treatment_repeat_rate),
                 fmt_pct(rule.shadow_repeat_rate),
                 fmt_pct(rule.causal_lift),
+                rule.fisher_p_value
+                    .map(|p| format!("{p:.4}"))
+                    .unwrap_or_else(|| "n/a".to_string()),
                 verdict_label(rule.verdict)
             );
         }

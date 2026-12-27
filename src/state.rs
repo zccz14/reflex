@@ -86,6 +86,8 @@ pub struct HiddenState {
     pub in_flight_by_rule: BTreeMap<String, String>,
     pub window: VecDeque<EventDigest>,
     pub outbox: VecDeque<Hint>,
+    #[serde(default)]
+    pub evicted_hints: u64,
 }
 
 impl HiddenState {
@@ -104,6 +106,18 @@ impl HiddenState {
             in_flight_by_rule: BTreeMap::new(),
             window: VecDeque::with_capacity(MAX_WINDOW_EVENTS),
             outbox: VecDeque::with_capacity(MAX_OUTBOX_HINTS),
+            evicted_hints: 0,
+        }
+    }
+
+    pub(crate) fn clear_in_flight_if_matches(&mut self, reflex_id: &str, hint_id: &str) {
+        if self
+            .in_flight_by_rule
+            .get(reflex_id)
+            .map(|id| id == hint_id)
+            .unwrap_or(false)
+        {
+            self.in_flight_by_rule.remove(reflex_id);
         }
     }
 
@@ -136,11 +150,22 @@ impl HiddenState {
 
         match &event.kind {
             EventKind::SessionStart { goal, cwd, .. } => {
-                if !goal.is_empty() {
+                if self.total_events > 1 {
+                    self.consecutive_failures_all = 0;
+                    self.consecutive_failures_by_tool.clear();
+                    self.delivered_by_rule.clear();
+                    self.in_flight_by_rule.clear();
+                    self.window.clear();
+                    self.outbox.clear();
                     self.session_goal = goal.clone();
-                }
-                if !cwd.is_empty() {
                     self.session_cwd = cwd.clone();
+                } else {
+                    if !goal.is_empty() {
+                        self.session_goal = goal.clone();
+                    }
+                    if !cwd.is_empty() {
+                        self.session_cwd = cwd.clone();
+                    }
                 }
             }
             EventKind::HintFeedback {
@@ -148,14 +173,7 @@ impl HiddenState {
                 reflex_id,
                 status,
             } => {
-                if self
-                    .in_flight_by_rule
-                    .get(reflex_id)
-                    .map(|id| id == hint_id)
-                    .unwrap_or(false)
-                {
-                    self.in_flight_by_rule.remove(reflex_id);
-                }
+                self.clear_in_flight_if_matches(reflex_id, hint_id);
                 match status {
                     HintFeedbackStatus::Delivered => {
                         let entry = self.delivered_by_rule.entry(reflex_id.clone()).or_default();
@@ -213,8 +231,11 @@ impl HiddenState {
                 };
                 self.in_flight_by_rule
                     .insert(rule.id.clone(), hint.hint_id.clone());
-                if self.outbox.len() >= MAX_OUTBOX_HINTS {
-                    self.outbox.pop_front();
+                if self.outbox.len() >= MAX_OUTBOX_HINTS
+                    && let Some(evicted) = self.outbox.pop_front()
+                {
+                    self.clear_in_flight_if_matches(&evicted.reflex_id, &evicted.hint_id);
+                    self.evicted_hints = self.evicted_hints.saturating_add(1);
                 }
                 self.outbox.push_back(hint.clone());
                 return Ok(Some(hint));
@@ -233,14 +254,7 @@ impl HiddenState {
                     dropped_stale,
                 };
             }
-            if self
-                .in_flight_by_rule
-                .get(&front.reflex_id)
-                .map(|id| id == &front.hint_id)
-                .unwrap_or(false)
-            {
-                self.in_flight_by_rule.remove(&front.reflex_id);
-            }
+            self.clear_in_flight_if_matches(&front.reflex_id, &front.hint_id);
             dropped_stale.push(front);
         }
         PollResult {
