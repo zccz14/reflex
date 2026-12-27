@@ -1,0 +1,135 @@
+# Evaluation, Comparison, and Falsification Protocol
+
+> **Epistemic status (`reflex/v0`):** Unvalidated hypothesis. Reflex ships a streaming runtime (`reflex serve` / `reflex step`), an optional offline replay diagnostic (`reflex replay`), and an exploratory post-hoc audit command (`reflex audit`). **No longitudinal production dataset yet demonstrates that Reflex produces positive net ROI—or outperforms existing approaches—on real agent workloads.** Furthermore, several measurement gaps in `v0` (documented in §5) must be closed before `reflex audit` output can be treated as causal evidence.
+
+---
+
+## 1. Symmetric Comparison of Existing Evaluation Challenges
+
+Evaluating runtime agent steering is difficult across *all* paradigms—including Reflex itself—because local intervention wins and end-to-end session costs often live on separate ledgers.
+
+### 1.1 Outbound Stream Rules (e.g., `omp` TTSR)
+
+`oh-my-pi` (`omp`) implements Time-Traveling Stream Rules (TTSR): regex and `ast-grep` rules over single-turn outbound streams (`text`, `thinking`, `toolcall` arguments), plus optional post-output LLM judging (`question` rules) and cross-turn repeat suppression (`once` / `after-gap` / `always`). Its manager defaults allow mid-stream abort and draft discard (`interruptMode: always`, `contextMode: discard`), while its bundled language style rules declare `interruptMode: never` (non-interrupting `developer`-message reminders).
+
+Why TTSR's net ROI remains hard to establish without a controlled experiment:
+- **No built-in counterfactual control group**: Sessions persist `ttsr_injection` records, but do not run randomized holdouts comparing injected vs. withheld trajectories on the same tasks.
+- **Architectural risks on the abort/discard path**: Historical `can1357/oh-my-pi` issues illustrate the kinds of failure modes stream-rewriting architectures must guard against—such as false-positive interruption cascades on broad topic regexes ([Issue #17700](https://github.com/can1357/oh-my-pi/issues/17700)), confabulation when an offending draft is discarded before retry ([Issue #7182](https://github.com/can1357/oh-my-pi/issues/7182)), message-history rewrite risks affecting queued follow-ups and append-only cache prefixes ([Issue #20052](https://github.com/can1357/oh-my-pi/issues/20052), subsequently fixed upstream), and historical streaming latency or cross-session suppression bugs ([Issue #14248](https://github.com/can1357/oh-my-pi/issues/14248), [Issue #20851](https://github.com/can1357/oh-my-pi/issues/20851), subsequently resolved upstream). These historical incidents are **not** claimed as permanent upstream defects; rather, they show how unmeasured costs (aborted tokens, cache invalidation, extra retries, silent non-firing) can easily obscure net value unless measured end-to-end.
+
+### 1.2 Online Async LLM Advisors (e.g., `omp` Advisor)
+
+Online advisors attach a secondary LLM (with optional read-only tools) to review transcript deltas—configurable across per-turn, every-`N`-turns, `agent-end`, or pre-gated (`judgeGate`) cadences. Their evaluation challenge is similar: inference RTT can produce stale findings on fast tool loops ([Issue #4850](https://github.com/can1357/oh-my-pi/issues/4850)), and comparing secondary-model spend against prevented mistakes requires task-level randomized controls on identical budgets.
+
+### 1.3 Reflex's Own Unproven Assumptions
+
+Reflex avoids mid-stream abort/discard and hot-path LLM inference by emitting strictly append-only hints from an external Rust state machine. **That does not make Reflex automatically better or immune to its own failure modes:**
+- Append-only hints still add input tokens to subsequent turns and do **not** guarantee upstream provider KV-cache hits.
+- Non-interrupting hints may be ignored under strong attention inertia or suffer delayed relapse in long contexts.
+- Reflex's own `v0` runtime has silent non-firing and accounting gaps (see §5) analogous to the silent failures observed in other systems.
+- Without head-to-head controlled experiments on identical tasks, models, and budgets, **no superiority claim over `omp` TTSR, `omp` Advisor, `agent-strace`, or stateful hooks is justified.**
+
+---
+
+## 2. Falsifiable Hypotheses (H1–H4)
+
+We state Reflex's thesis as four falsifiable hypotheses. **Only H2 decides whether Reflex is worth adopting as a product.** H1, H3, and H4 are diagnostic mechanisms that explain *why* H2 succeeds or fails; they **cannot overrule** a negative or null H2 verdict.
+
+| ID | Role | Hypothesis | Primary Estimand | Falsification / Rejection Condition |
+| :--- | :--- | :--- | :--- | :--- |
+| **H2 (Product Verdict)** | **Primary** | Adopting Reflex yields positive net economic value over a **true No-Reflex baseline** without degrading task success. | **Single pre-registered primary endpoint**: full-cost delta per randomized root task—including provider-billed USD (main + subthreads + retries), sidecar compute/I/O overhead, harness integration and rule-maintenance amortization, offline conditioning LLM spend, and human false-positive triage cost—subject to a pre-registered **task-success non-inferiority margin** (e.g., `-2.0pp`). Wall-clock duration, token count, and human rescue rate are secondary diagnostics—no post-hoc winner picking across metrics. | Upper bound of the 95% confidence interval for net economic benefit falls below the pre-registered minimum economically meaningful effect (MDE), **or** task success breaches the non-inferiority / harm bound. |
+| **H1 (Mechanism)** | Diagnostic | On first eligible opportunities, injecting a fresh hint reduces recurrence of the *same* underlying fault compared to silent control. | First-opportunity micro-randomized difference in independent, blinded recovery vs. same-fault recurrence over a pre-registered post-opportunity observation window (never using the rule's own trigger as the outcome judge). | Fixed-weight stratified lift fails to clear a Day-0 pre-registered numeric lift threshold (e.g., `< +5.0pp`) or harm exceeds a Day-0 numeric ceiling (if no Day-0 numeric thresholds are pre-registered, treat H1 strictly as exploratory). |
+| **H3 (Timing & Relapse)** | Diagnostic | Early intervention (before long failed trajectories accumulate) achieves higher sustained recovery and lower delayed relapse than late intervention. | Separate rates of (a) immediate recovery within `K_short` subsequent valid decisions, (b) delayed relapse within `K_long` decisions, and (c) final task success—tested via **randomized intervention timing** rather than purely post-hoc context-length bucketing. | Early-vs-late delta fails a Day-0 pre-registered numeric threshold or early delayed-relapse rate exceeds a Day-0 numeric ceiling (if un-registered, treat H3 strictly as exploratory; note that relapse motivates testing alternative interventions without automatically proving compaction/rollback is necessary). |
+| **H4 (Rule-Production Yield)** | Diagnostic | Offline LLM reflection over historical tapes generates rules with acceptable full-funnel yield and real-world failure coverage. | Full-funnel accounting from **all generated candidates** (including rejected, revised, zero-trigger, underpowered, and pruned rules, with trial budgets grouped by rule family) plus independent human-annotated coverage over *unintervened* production failures on a frozen forward-validation split. | Full-funnel survival yield falls below a Day-0 pre-registered numeric floor or unintervened failure coverage falls below a Day-0 numeric floor (if un-registered, treat H4 strictly as exploratory). *(Note: the offline LLM rule generator is an architectural design target, not yet shipped in this repository.)* |
+
+---
+
+## 3. Statistical & Experimental Design Requirements
+
+To prevent self-deception, p-hacking, and Simpson's Paradox, any formal evaluation must satisfy all five statistical constraints:
+
+1. **Randomization unit matches analysis unit (ITT for H2)**:
+   - For H2, randomize at the **root task** level (all retries, resumptions, and child threads inherit the root task's arm). Analyze strictly by **Intention-to-Treat (ITT)**—retaining zero-trigger, dropped, timed-out, and errored tasks.
+   - To separate **marginal hint value** from **net adoption ROI**, choose and freeze one allocation design at Day 0: either a **two-arm 1:1** design (`No-Reflex Baseline` vs. `Treatment`, accounting for all sidecar, integration, offline conditioning, maintenance, and false-positive triage costs in Treatment) or a **three-arm 1:1:1** design (`No-Reflex Baseline` vs. `Shadow Control with non-injecting sidecar` vs. `Treatment`, explicitly attributing sidecar, integration, offline conditioning, maintenance, and false-positive triage costs when comparing `Treatment` against `No-Reflex`).
+   - Do **not** estimate single-rule causal effects (H1) from post-treatment triggered subsets of H2 (upstream rule firings alter which sessions remain eligible for downstream rules). Measure H1 via dedicated first-eligible-opportunity micro-randomization.
+2. **Pre-exposure assignment ledger**:
+   - Assignment must happen *before* the first possible intervention and be written to an immutable assignment ledger (`experiment_id`, `root_task_id`, `assignment_unit`, `arm`, `allocation_version`, `pack_hash`, `assigned_at`). Analysis joins outcomes to this ledger—never trusting self-reported feedback labels alone.
+3. **Realistic power & small-sample-safe inference**:
+   - Normal-approximation `z`-tests at tiny counts are invalid (e.g., `0/30` vs. `3/30` yields `z = 1.777`, yet one-sided Fisher's exact test is `p ≈ 0.119`).
+   - Detecting a realistic 5pp absolute reduction (e.g., `20% -> 15%`) at two-sided `α = 0.05` and `80%` power requires **~905 independent units per arm** before adjusting for clustering or attrition.
+   - Pre-register MDE, baseline rate, power, two-sided `α`, cluster-robust confidence intervals (or exact tests for binary endpoints), testing families, and formal alpha-spending / sequential-testing boundaries (weekly frozen snapshots alone do **not** control optional stopping).
+4. **No unweighted pooling or sign clipping**:
+   - Pooling exposures across heterogeneous rules without fixed weights invites **Simpson's Paradox** (every individual rule can worsen by `-10pp` while the pooled average displays `+25pp`). Always report fixed-weight stratified estimates and **signed** (unclipped) net effects—never `max(0)` clipping.
+5. **Decoupled, blinded outcome classification**:
+   - Outcome judges must be decoupled from the rule's trigger condition and applied identically to both arms. Separately encode: `recovered`, `same_fault_relapsed`, `abandoned/crashed`, `truncated`, `human_rescued`, and `inconclusive`. Never default `inconclusive` or truncated sessions to "non-repeat / recovered."
+
+---
+
+## 4. Minimum Executable 30–60 Day Longitudinal Protocol
+
+The following checklist is an **entry gate**, not optional guidance. Formal RCT claims require completing every phase in order:
+
+### Phase 0 (Day 0): Pre-Registration
+- [ ] Freeze `experiment_id`, git commit SHA, `ReflexPack` (`pack_hash`), rule evaluation order, injection role/channel, and turn-boundary placement.
+- [ ] Freeze task eligibility criteria, exclusion rules, existing project manuals/hooks, and model/harness configurations.
+- [ ] Freeze arm design (`1:1` two-arm or `1:1:1` three-arm), primary endpoint (H2 net full cost per root task, explicitly including provider USD, sidecar compute/I/O, integration/maintenance amortization, offline LLM conditioning, and false-positive triage), MDE, task-success non-inferiority margin, harm stop bounds, numeric thresholds and observation windows for any confirmatory diagnostic (H1/H3/H4; otherwise label them exploratory), sample budget, and hard end date.
+
+### Phase 1 (Days 1–3): A/A Calibration
+- [ ] For **two-arm 1:1** (`No-Reflex` vs. `Treatment`), run both arms with hint injection disabled (baseline mode) to verify 1:1 allocation balance, complete telemetry capture, and exact reconciliation against provider billing, non-provider cost ledgers, and task outcomes.
+- [ ] For **three-arm 1:1:1** (`No-Reflex` vs. `Shadow` vs. `Treatment`), run `No-Reflex` on arm A and the non-injecting sidecar on arms B & C to verify 1:1:1 balance, sidecar overhead measurement, deterministic trigger parity between B & C, and exact billing/outcome reconciliation across all three arms.
+- [ ] Run synthetic end-to-end probes to confirm the live injection channel actually delivers hints into the model context when enabled.
+- [ ] **Do not start the RCT** until A/A calibration passes with zero unexplained discrepancy.
+
+### Phase 2 (Days 4–53): Continuous Enrollment & Reconciliation
+- [ ] Continuously enroll *every* eligible root task (no cherry-picking tasks expected to trigger rules).
+- [ ] Stratify root-task randomization (`1:1` for two-arm or `1:1:1` for three-arm) by `(harness, repo, model, time block)`; retries, resumptions, and child threads inherit the root arm.
+- [ ] Reconcile every enrolled root task and trigger opportunity along its exact arm path (never merging withheld/dropped events into `consumed`, and retaining every path through final ITT `outcome`):
+  ```text
+  Treatment (triggered):   assigned -> eligible -> generated -> polled -> injected -> consumed_by_model -> outcome
+                                                                       -> dropped_stale                  -> outcome
+  Shadow (triggered):      assigned -> eligible -> generated -> polled -> withheld                       -> outcome
+  Zero-trigger (T / S):    assigned -> no_trigger                                                        -> outcome
+  No-Reflex Baseline:      assigned -> baseline_run                                                      -> outcome
+  ```
+- [ ] Log every queue drop, outbox eviction, parser error, and cross-arm contamination event. Store raw sensitive logs locally; publish anonymized aggregate ledgers including all pruned/failed rules.
+- [ ] Pre-define completion criteria per task before execution and judge outcomes blinded to arm assignment (covering failures, blocks, abandonments, timeouts, rework, and human rescues). Reconcile full cost from provider invoices (including child threads and retries) **plus** sidecar compute/I/O, integration/maintenance amortization, offline conditioning spend, and human false-positive triage cost.
+- [ ] Weekly checks inspect **only** data integrity and pre-registered harm stop bounds—never tune rules, windows, eligibility, or primary metrics mid-experiment. Any pack/code change opens a new cohort.
+
+### Phase 3 (Days 54–60): Follow-Up & Final Decision Hierarchy
+- [ ] Complete a uniform 7-day follow-up window for open tasks, freeze the dataset, and run pre-registered ITT analysis with cluster-robust confidence intervals.
+- [ ] Apply the decision hierarchy strictly in order (**no escape hatches**):
+
+| Priority | Condition | Mandatory Decision |
+| :--- | :--- | :--- |
+| **1** | Safety or task-success rate crosses the pre-registered harm bound | **Immediate Stop** |
+| **2** | Lower CI bound of H2 net economic benefit exceeds MDE **and** task success satisfies non-inferiority | **Expand Deployment** |
+| **3** | Upper CI bound of H2 net economic benefit remains below MDE | **Retire / Kill Current Approach** |
+| **4** | Any other outcome (underpowered / CI spans MDE) | **Inconclusive — do not expand by default.** At most **one** independently pre-registered replication run with a hard deadline; no open-ended `COLLECTING` or repeated post-hoc re-interpretation. |
+
+---
+
+## 5. Known Measurement & Implementation Gaps in Current `reflex/v0`
+
+In keeping with strict falsifiability, the current `reflex/v0` codebase has concrete gaps that **disqualify it from being used as a standalone causal proof engine today**:
+
+1. **No built-in assignment enforcement (`src/protocol.rs`, `src/engine.rs`, `src/cli.rs`)**:
+   - `should_shadow_withhold` is an uncalled library helper; `reflex serve` performs no randomization, maintains no assignment ledger, and does not perform prompt injection. `reflex audit` blindly trusts externally supplied `delivered`/`shadow_withheld` labels.
+2. **Audit integrity & statistical flaws (`src/audit.rs`)**:
+   - Does not deduplicate repeated tapes or exposures, does not verify `pack_hash` or real hint provenance, and accepts arbitrary unknown rule IDs. Passing two example tapes five times each produces `KEEP_PROVEN` (`z = 3.162`) from only two underlying sessions.
+   - Re-uses the rule's own `eval_condition` as the outcome judge (stateful conditions like `consecutive_failures` or `target_churn` can stay true on the next valid step and misclassify recovery as `ignored`), treats abandoned/truncated sessions with no subsequent events as non-repeats, counts unrelated tool successes or human rescues as `break_out`, and sets `triggered_on_error` from the event immediately preceding `hint_feedback` rather than `based_on_seq`.
+   - `break_out` currently requires `!repeated_in_session`, which makes "short-window `break_out` followed by delayed relapse" impossible to express in current receipts; short-window vs. full-session exposure outcomes are not exported separately.
+   - Pooled metrics average raw exposures across rules (vulnerable to Simpson's Paradox) and clip `estimated_prevented_repeats` with `.max(0.0)`.
+   - Default `DEFAULT_MIN_SAMPLES = 5` is far too small for a normal `z`-test, and `backfire_rate > 0.15` can emit `PRUNE_HARMFUL` with zero Shadow samples. **All `v0` `reflex audit` verdicts must be treated as exploratory signals only.**
+3. **Replay diagnostic loopholes (`src/replay.rs`, `src/cli.rs`)**:
+   - Accepts empty clean/pitfall corpora (`PASS` with 0 tapes), credits any firing rule on a pitfall tape regardless of fault match, allows `based_on_seq <= correction_seq` (firing on the user's correction message with `lead = 0`), does not gate on positive lead time, and is not enforced by `reflex serve`.
+   - Simulates synchronous immediate polling/delivery and renumbers sequence IDs, so it verifies historical *detection* only—not async backlog/staleness or post-intervention counterfactual trajectories.
+4. **Runtime silent-drop & state-reset bugs (`src/engine.rs`, `src/state.rs`, `src/pack.rs`)**:
+   - If more than `MAX_OUTBOX_HINTS` (16) hints accumulate without polling, evicted hints leave their rules suppressed in `in_flight` with no feedback path.
+   - Duplicate `seq` events can return `accepted: true` from `push_event` while being ignored by `step`; reusing a worker across a new `session_start` does not reset per-session fire counts or refractory cooldowns.
+   - Queue saturation during `Drop` can fail to enqueue `Shutdown` before `join()`.
+   - Ring-buffer history is fixed at 64 events (affecting sliding-window detectors `repeated_error_signature`, `target_churn`, and `window`-scoped `lexical_score`, where `window_events > 64` silently inspects at most 64 events; by contrast, `consecutive_failures` is an independent cumulative failure counter and `min_steps` is a session-long event counter), and per-tool counters grow with distinct tool names.
+5. **Adapter & label noise (`src/adapter.rs`)**:
+   - Unstructured JSON errors without an explicit exit code (e.g., `{"error":"time out"}`) can parse as `exit_code = 0`, while benign output containing strings like `SyntaxError:` can parse as `exit_code = 1`.
+   - Non-numeric timestamps and tool durations can default to `0`, and malformed lines are silently skipped.
+   - Counting `user_message` events conflates ordinary user follow-ups with genuine human error rescues.
+6. **End-to-end session telemetry missing**:
+   - `reflex/v0` tapes do not yet record provider-billed tokens, cache hit rates, USD spend, wall-clock duration, or blinded task-completion labels required for H2, and the offline LLM rule generator (H4) is not yet implemented in this repository.
